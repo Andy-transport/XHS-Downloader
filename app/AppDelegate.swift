@@ -600,6 +600,16 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
     // bytes from the page's JavaScript context. All callbacks run on
     // the main thread; completion is called exactly once.
     func download(urlString: String, platform: String, from parseWebView: WKWebView, in parentView: UIView, completion: @escaping (URL?, String?) -> Void) {
+        // WKWebView and UIView work must run on the main thread. The
+        // caller is reached from a URLSession completion handler, which
+        // runs on a background queue — creating the webView there
+        // crashed the app on save in build 6. Bounce to main first.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.download(urlString: urlString, platform: platform, from: parseWebView, in: parentView, completion: completion)
+            }
+            return
+        }
         guard let url = URL(string: urlString), !urlString.isEmpty else {
             completion(nil, "视频下载失败（浏览器内下载也失败：链接无效）。")
             return
@@ -1983,6 +1993,16 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // gets an error page from the CDN. The download webView shares the
     // parse webView's data store, so the page's session carries over.
     func downloadVideoViaWebView(urlString: String, platform: String, completion: @escaping (URL?, String?) -> Void) {
+        // Same main-thread rule as the downloader itself: this is
+        // reached from a URLSession completion handler (background
+        // queue), and touching WKWebView / UIView off the main thread
+        // crashed the app on save in build 6.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.downloadVideoViaWebView(urlString: urlString, platform: platform, completion: completion)
+            }
+            return
+        }
         let downloader = WebViewVideoDownloader()
         videoDownloader = downloader
         downloader.download(urlString: urlString, platform: platform, from: webView, in: view) { [weak self] fileURL, failure in
