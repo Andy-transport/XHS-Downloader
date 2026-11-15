@@ -1,33 +1,43 @@
-# 小红书下载（XHS Downloader）
+# 小红书抖音下载（XHS Downloader）
 
-在小红书里复制一条笔记的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
+在小红书或抖音里复制一条笔记 / 视频的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
 
-- 应用名：小红书下载，版本 1.0.0（build 1）
+- 应用名：小红书抖音下载，版本 1.0.0（build 2）
 - 包名：com.andytransport.xhsdownloader
 - 仓库：Andy-transport/XHS-Downloader
 
 ## 用法
 
-1. 在小红书打开一条笔记，点分享 → 复制链接。
+1. 在小红书或抖音打开一条笔记 / 视频，点分享 → 复制链接。
 2. 打开本 App，点「粘贴」，再点「解析下载」。
 3. 下面出现图片 / 视频缩略图，点一下可以取消勾选，点「全选」可以全选 / 全不选。
 4. 点「保存选中到相册」，按提示允许相册权限，等它一张一张保存完。
-5. 「打开原笔记」可以在 Safari 里打开这条笔记。
+5. 「打开原笔记」可以在 Safari 里打开这条笔记 / 视频。
 
 ## 原理
 
-App 用一个隐藏的内置浏览器打开笔记页，读页面里的 `window.__INITIAL_STATE__`，拿到原图地址（`sns-img-bd.xhscdn.com`）和视频原片地址。原图本身是没有水印的，水印是小红书 App 在你长按保存时才加上去的，所以下下来就是干净的原图。
+App 用一个隐藏的内置浏览器打开笔记页，读页面里嵌的数据：
 
-如果内置浏览器解析失败，会改成直接下载笔记页 HTML 再解析；再失败就直接在页面里扫 `sns-img` / `sns-video-bd` 的地址。
+- 小红书：`window.__INITIAL_STATE__`，拿到原图地址（`sns-img-bd.xhscdn.com`）和视频原片地址。原图本身是没有水印的，水印是小红书 App 在你长按保存时才加上去的，所以下下来就是干净的原图。
+- 抖音：页面里的 `RENDER_DATA`（URL 编码的 JSON），其次是 `window._ROUTER_DATA` / `window._SSR_HYDRATED_DATA`，路径是 `loaderData.video_<id>/page.videoInfoRes.item_list[0]`，视频播放地址取 `video.play_addr.url_list`，把里面的 `playwm` 换成 `play` 得到无水印流（原 `playwm` 地址留作备用）；图文取 `images[].url_list`；封面只取 `video.cover`。
+
+如果内置浏览器解析失败，会改成直接下载页面 HTML 再解析；再失败就直接在页面里扫 CDN 地址（小红书 `sns-img` / `sns-video-bd`，抖音 `v*-web.douyin.com` / `aweme.snssdk.com` / `p*-sign.douyinpic.com`）。
 
 ## 限制（先说清楚）
 
 - 链接里的参数会过期，请用刚复制的新链接，旧链接经常解析失败。
-- 私密、已删除、需要登录才能看的笔记下不了。
-- 小红书反爬比较严，偶尔会解析失败，过一会儿换条新复制的链接再试。
-- 视频原片有时拿不到，这时会用网页播放流代替，网页流可能带小红书号水印。
+- 私密、已删除、需要登录才能看的笔记 / 视频下不了。
+- 小红书和抖音的反爬都比较严，偶尔会解析失败（抖音可能弹出风控验证页），过一会儿换条新复制的链接再试。
+- 抖音去水印靠 `playwm` → `play` 换地址，如抖音改版、改签名校验，可能失效，这时下载会回落到带水印的原地址。
+- 抖音的 `iesdouyin.com` iteminfo 接口没有用：2026 年的资料说它现在要登录 / 签名 / 匿名 ttwid，不适合做匿名兜底。
+- 小红书视频原片有时拿不到，这时会用网页播放流代替，网页流可能带小红书号水印。
 - 仅供个人保存，请尊重原作者，不要商用、不要转载到别的平台。
 
 ## 打包
 
 GitHub Actions（macOS）跑 `bash build.sh`：用 `swiftc` 编译 Swift（不签名），打包成未签名的 IPA `XHS-Downloader-1.0.0-unsigned.ipa`，侧载安装时用自己的 Apple ID 重新签名。
+
+## 版本
+
+- build 1：只有小红书（图片 + 视频）。
+- build 2：加入抖音（视频 + 图文），应用名改为小红书抖音下载；修了一个编译错误（`creationRequestForAssetFromVideo(fileURL:)` 改为 `atFileURL:`）。

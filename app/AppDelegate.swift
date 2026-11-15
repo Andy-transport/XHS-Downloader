@@ -2,14 +2,18 @@ import UIKit
 import WebKit
 import Photos
 
-// 小红书下载 (XHS Downloader) 1.0.0 — Swift + UIKit + WebKit + Photos.
-// Flow: paste a Xiaohongshu share text/link -> extract the note URL ->
-// resolve xhslink short links -> hidden WKWebView loads the note page and
-// extracts window.__INITIAL_STATE__ (fallback: fetch the page HTML and
-// parse the same state, then a raw sns-img / sns-video-bd URL scan) ->
-// grid of original images / video -> save selected items to Photos.
-// Original images live on sns-img-bd.xhscdn.com; the watermark the app
-// adds when long-press saving is NOT burned into the original file.
+// 小红书抖音下载 (XHS Downloader) 1.0.0 build 2 — Swift + UIKit + WebKit + Photos.
+// Flow: paste a Xiaohongshu or Douyin share text/link -> detect platform ->
+// resolve short links (xhslink / v.douyin.com) -> hidden WKWebView loads
+// the note page and extracts the embedded state (Xiaohongshu:
+// window.__INITIAL_STATE__; Douyin: RENDER_DATA / _ROUTER_DATA /
+// _SSR_HYDRATED_DATA; fallback: fetch the page HTML and parse the same
+// state, then a raw CDN URL scan) -> grid of original images / video ->
+// save selected items to Photos.
+// Xiaohongshu originals live on sns-img-bd.xhscdn.com; the watermark the
+// app adds when long-press saving is NOT burned into the original file.
+// Douyin videos: play_addr url_list with "playwm" replaced by "play" for
+// the watermark-free stream (original playwm URL kept as fallback).
 // Personal use only: respect the original author, no commercial reuse.
 // Built with iOS SDK 26.5 (Xcode 26.6) via GitHub Actions swiftc,
 // unsigned IPA, sideload with your own Apple ID.
@@ -34,6 +38,7 @@ struct MediaItem {
     let fallbackURL: String?
     let thumbURL: String
     let duration: Double // seconds, 0 when unknown
+    let platform: String // "xhs" or "douyin" (drives the Referer header)
 }
 
 struct NoteInfo {
@@ -47,6 +52,48 @@ struct NoteInfo {
 
 let xhsDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 let xhsReferer = "https://www.xiaohongshu.com/"
+let douyinReferer = "https://www.douyin.com/"
+
+enum SharePlatform: String {
+    case xiaohongshu = "xhs"
+    case douyin = "douyin"
+}
+
+// Platform detection from the pasted URL: douyin.com / iesdouyin.com /
+// v.douyin.com -> Douyin; xiaohongshu.com / xhslink.com / xhslink.cn -> Xiaohongshu.
+func detectPlatform(from urlString: String) -> SharePlatform? {
+    let lower = urlString.lowercased()
+    if lower.contains("douyin.com") || lower.contains("iesdouyin.com") { return .douyin }
+    if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") || lower.contains("xhslink.cn") { return .xiaohongshu }
+    return nil
+}
+
+// Extract the numeric Douyin video/note id: /video/<id>, /note/<id>,
+// /share/video/<id>, /share/note/<id>, /share/slides/<id>. Ids are
+// 19 digits in practice; accept 6-20 digits.
+func extractDouyinID(from urlString: String) -> String? {
+    let pattern = "(?:/video/|/note/|/share/(?:video|note|slides)/)(\\d{6,20})"
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+    let range = NSRange(urlString.startIndex..., in: urlString)
+    guard let match = regex.firstMatch(in: urlString, options: [], range: range),
+          let idRange = Range(match.range(at: 1), in: urlString) else { return nil }
+    return String(urlString[idRange])
+}
+
+func buildDouyinPageURL(videoID: String) -> String {
+    return "https://www.douyin.com/video/\(videoID)"
+}
+
+// Douyin video URLs: primary = first play_addr URL with "playwm"
+// replaced by "play" (watermark-free stream); fallback = the original
+// playwm URL. When no URL contains playwm, primary is the first URL.
+func resolveDouyinVideoURLs(_ urls: [String]) -> (primary: String, fallback: String?) {
+    guard let first = urls.first(where: { !$0.isEmpty }) else { return ("", nil) }
+    if first.contains("playwm") {
+        return (first.replacingOccurrences(of: "playwm", with: "play"), first)
+    }
+    return (first, nil)
+}
 
 // Extract the first http(s) URL from pasted share text. Trailing Chinese
 // punctuation and closing brackets that come from the share text are cut.
@@ -166,6 +213,108 @@ func resolveVideoURLs(originVideoKey: String, mediaDict: [String: Any]?, mediaV2
     return (bestMaster ?? "", nil)
 }
 
+// MARK: - Douyin helpers
+
+// Find the aweme detail dict inside a parsed RENDER_DATA / _ROUTER_DATA /
+// _SSR_HYDRATED_DATA root object. Known shapes:
+// - root["videoInfoRes"]["item_list"][0]
+// - root["app"]["videoInfoRes"]["item_list"][0]
+// - root["loaderData"][<video_<id>/page>]["videoInfoRes"]["item_list"][0]
+// - root["aweme"]["detail"]
+// - root["item_list"][0]
+func douyinItem(from root: [String: Any]) -> [String: Any]? {
+    func itemListFirst(_ dict: [String: Any]) -> [String: Any]? {
+        guard let list = dict["item_list"] as? [[String: Any]], let first = list.first else { return nil }
+        return first
+    }
+    if let res = root["videoInfoRes"] as? [String: Any], let item = itemListFirst(res) { return item }
+    if let app = root["app"] as? [String: Any],
+       let res = app["videoInfoRes"] as? [String: Any], let item = itemListFirst(res) { return item }
+    if let loader = root["loaderData"] as? [String: Any] {
+        for (_, v) in loader {
+            if let page = v as? [String: Any],
+               let res = page["videoInfoRes"] as? [String: Any],
+               let item = itemListFirst(res) { return item }
+        }
+    }
+    if let aweme = root["aweme"] as? [String: Any],
+       let detail = aweme["detail"] as? [String: Any] { return detail }
+    return itemListFirst(root)
+}
+
+// First url_list entry of a Douyin media object ({url_list: [...]}).
+func douyinFirstURL(_ obj: Any?) -> String {
+    guard let dict = obj as? [String: Any],
+          let list = dict["url_list"] as? [String], let first = list.first else { return "" }
+    return first
+}
+
+// Normalise one raw Douyin aweme detail dict into the same shape the
+// JS extractor returns: title / author / type / video{playAddrUrls,
+// coverUrl, duration(seconds)} / images[{url}]. Cover is taken from
+// video.cover only — never from a global "origincover" search (that
+// hits avatars and BGM art). Douyin durations are milliseconds.
+func normalizeDouyinItem(_ item: [String: Any]) -> [String: Any] {
+    var out: [String: Any] = [:]
+    out["title"] = item["desc"] as? String ?? ""
+    if let a = item["author"] as? [String: Any] { out["author"] = a["nickname"] as? String ?? "" }
+    var images: [[String: String]] = []
+    if let list = item["images"] as? [[String: Any]] {
+        for im in list {
+            let u = douyinFirstURL(im)
+            if !u.isEmpty { images.append(["url": u]) }
+        }
+    }
+    out["images"] = images
+    if let video = item["video"] as? [String: Any] {
+        var playURLs: [String] = []
+        if let playAddr = video["play_addr"] as? [String: Any],
+           let list = playAddr["url_list"] as? [String] { playURLs = list }
+        var duration = video["duration"] as? Double ?? 0
+        if duration == 0, let d = video["duration"] as? Int { duration = Double(d) }
+        if duration > 1000 { duration /= 1000 }
+        out["video"] = ["playAddrUrls": playURLs, "coverUrl": douyinFirstURL(video["cover"]), "duration": duration]
+        out["type"] = playURLs.isEmpty ? (images.isEmpty ? "" : "image") : "video"
+    } else {
+        out["type"] = images.isEmpty ? "" : "image"
+    }
+    return out
+}
+
+// Convert one normalised Douyin note dict (JS extractor output or
+// normalizeDouyinItem output) into media items. Video notes carry
+// video.playAddrUrls; image notes carry images[].url. A video item is
+// only added when a playable URL exists.
+func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], title: String, author: String, isVideo: Bool)? {
+    let title = dict["title"] as? String ?? ""
+    let author = dict["author"] as? String ?? ""
+    var out: [MediaItem] = []
+    var isVideo = false
+    if let images = dict["images"] as? [[String: Any]] {
+        for (i, im) in images.enumerated() {
+            let url = im["url"] as? String ?? ""
+            if url.isEmpty { continue }
+            out.append(MediaItem(id: "dy-img-\(i)", kind: "image", primaryURL: url, fallbackURL: nil, thumbURL: url, duration: 0, platform: "douyin"))
+        }
+    }
+    if let video = dict["video"] as? [String: Any] {
+        let playURLs = video["playAddrUrls"] as? [String] ?? []
+        let resolved = resolveDouyinVideoURLs(playURLs)
+        if !resolved.primary.isEmpty {
+            isVideo = true
+            var duration = video["duration"] as? Double ?? 0
+            if duration == 0, let d = video["duration"] as? Int { duration = Double(d) }
+            if duration > 1000 { duration /= 1000 }
+            let cover = video["coverUrl"] as? String ?? ""
+            var thumb = cover
+            if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
+            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin"))
+        }
+    }
+    if out.isEmpty { return nil }
+    return (out, title, author, isVideo)
+}
+
 // Clean a window.__INITIAL_STATE__ JSON blob for the HTML fallback:
 // "new Map([])" -> "[]", ":undefined" -> ":null".
 func cleanInitialStateJSON(_ raw: String) -> String {
@@ -257,6 +406,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var items: [MediaItem] = []
     var selectedIDs = Set<String>()
     var currentNote: NoteInfo?
+    var currentPlatform: SharePlatform = .xiaohongshu
+    var currentPlatformLabel = "小红书"
     var thumbCache = NSCache<NSString, UIImage>()
     var isParsing = false
 
@@ -281,7 +432,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func setupUI() {
         let titleLabel = UILabel()
-        titleLabel.text = "小红书下载"
+        titleLabel.text = "小红书抖音下载"
         titleLabel.font = .boldSystemFont(ofSize: 22)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(titleLabel)
@@ -310,7 +461,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         view.addSubview(topRow)
 
         statusLabel = UILabel()
-        statusLabel.text = "在小红书点分享 → 复制链接，粘贴到上面，再点解析下载。"
+        statusLabel.text = "在小红书或抖音点分享 → 复制链接，粘贴到上面，再点解析下载。"
         statusLabel.font = .systemFont(ofSize: 14)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
@@ -412,7 +563,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let cached = thumbCache.object(forKey: item.thumbURL as NSString)
         cell.configure(item: item, image: cached, selected: selectedIDs.contains(item.id))
         if cached == nil, let url = URL(string: item.thumbURL) {
-            URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            var thumbRequest = URLRequest(url: url)
+            thumbRequest.setValue(item.platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+            thumbRequest.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: thumbRequest) { [weak self] data, _, _ in
                 guard let self = self, let data = data, let image = UIImage(data: data) else { return }
                 self.thumbCache.setObject(image, forKey: item.thumbURL as NSString)
                 DispatchQueue.main.async {
@@ -449,7 +603,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             linkTextView.text = s
             setStatus("已粘贴，点解析下载。")
         } else {
-            setStatus("剪贴板里没有文字，先去小红书复制链接。")
+            setStatus("剪贴板里没有文字，先去小红书或抖音复制链接。")
         }
     }
 
@@ -504,11 +658,30 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         guard !isParsing else { return }
         let text = linkTextView.text ?? ""
         guard let firstURL = extractFirstURL(from: text) else {
-            fail("链接里没有找到小红书地址，请检查复制的链接。")
+            fail("链接里没有找到小红书或抖音的地址，请检查复制的链接。")
+            return
+        }
+        guard let platform = detectPlatform(from: firstURL) else {
+            fail("只支持小红书和抖音的分享链接，请检查复制的链接。")
             return
         }
         isParsing = true
+        currentPlatform = platform
+        currentPlatformLabel = platform == .douyin ? "抖音" : "小红书"
         setStatus("正在解析链接…")
+        if platform == .douyin {
+            resolveDouyinLink(firstURL) { [weak self] finalURL in
+                guard let self = self else { return }
+                guard let videoID = extractDouyinID(from: finalURL) ?? extractDouyinID(from: firstURL) else {
+                    self.fail("链接里没有找到抖音视频地址，请检查复制的链接。")
+                    return
+                }
+                let pageURL = buildDouyinPageURL(videoID: videoID)
+                self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: pageURL)
+                self.parseDouyinWithWebView(pageURL: pageURL)
+            }
+            return
+        }
         resolveShortLink(firstURL) { [weak self] finalURL in
             guard let self = self else { return }
             guard let noteID = extractNoteID(from: finalURL) else {
@@ -520,6 +693,26 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: pageURL)
             self.parseWithWebView(pageURL: pageURL)
         }
+    }
+
+    // v.douyin.com short links (and iesdouyin.com share links) redirect
+    // to the real video page. URLSession follows redirects; the final
+    // response.url is the real URL. Non-short Douyin links pass through.
+    func resolveDouyinLink(_ urlString: String, completion: @escaping (String) -> Void) {
+        guard let url = URL(string: urlString) else { completion(urlString); return }
+        let host = url.host ?? ""
+        guard host.contains("v.douyin.com") || host.contains("iesdouyin.com") else {
+            completion(urlString)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(douyinReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 20
+        URLSession.shared.dataTask(with: request) { _, response, _ in
+            let final = response?.url?.absoluteString ?? urlString
+            DispatchQueue.main.async { completion(final) }
+        }.resume()
     }
 
     // xhslink.com / xhslink.cn short links redirect to the real note URL.
@@ -563,11 +756,34 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         webView.load(request)
     }
 
+    // MARK: - Primary parse (Douyin): hidden WKWebView
+
+    func parseDouyinWithWebView(pageURL: String) {
+        guard let url = URL(string: pageURL) else {
+            fail("链接里没有找到抖音视频地址，请检查复制的链接。")
+            return
+        }
+        webDone = false
+        webTimeout?.invalidate()
+        webTimeout = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
+            guard let self = self, !self.webDone else { return }
+            self.webDone = true
+            self.webView.stopLoading()
+            self.setStatus("网页加载超时，改用直接读取页面…")
+            self.fallbackDouyinParse(pageURL: pageURL)
+        }
+        var request = URLRequest(url: url)
+        request.setValue(douyinReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 25
+        webView.load(request)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !webDone else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self, !self.webDone else { return }
-            self.webView.evaluateJavaScript(Self.jsExtractor) { [weak self] result, _ in
+            let js = self.currentPlatform == .douyin ? Self.douyinJsExtractor : Self.jsExtractor
+            self.webView.evaluateJavaScript(js) { [weak self] result, _ in
                 guard let self = self, !self.webDone else { return }
                 guard let jsonString = result as? String,
                       let data = jsonString.data(using: .utf8),
@@ -575,18 +791,30 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                       let dict = obj as? [String: Any] else {
                     self.webDone = true
                     self.webTimeout?.invalidate()
-                    self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
+                    if self.currentPlatform == .douyin {
+                        self.fallbackDouyinParse(pageURL: self.currentNote?.pageURL ?? "")
+                    } else {
+                        self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
+                    }
                     return
                 }
                 if dict["error"] != nil {
                     self.webDone = true
                     self.webTimeout?.invalidate()
-                    self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
+                    if self.currentPlatform == .douyin {
+                        self.fallbackDouyinParse(pageURL: self.currentNote?.pageURL ?? "")
+                    } else {
+                        self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
+                    }
                     return
                 }
                 self.webDone = true
                 self.webTimeout?.invalidate()
-                self.handleParsedNote(dict)
+                if self.currentPlatform == .douyin {
+                    self.handleParsedDouyinNote(dict)
+                } else {
+                    self.handleParsedNote(dict)
+                }
             }
         }
     }
@@ -595,7 +823,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         guard !webDone else { return }
         webDone = true
         webTimeout?.invalidate()
-        fallbackParse(pageURL: currentNote?.pageURL ?? "")
+        if currentPlatform == .douyin {
+            fallbackDouyinParse(pageURL: currentNote?.pageURL ?? "")
+        } else {
+            fallbackParse(pageURL: currentNote?.pageURL ?? "")
+        }
     }
 
     // JS extractor: reads window.__INITIAL_STATE__.note.noteDetailMap and
@@ -631,6 +863,75 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     })();
     """
 
+    // Douyin JS extractor: reads the embedded page state and returns a
+    // JSON string in the normalised shape (title / author / type /
+    // video{playAddrUrls, coverUrl, duration} / images[{url}]).
+    // Sources, in order: <script id="RENDER_DATA"> (its content is
+    // URL-encoded JSON — decodeURIComponent first), window._ROUTER_DATA,
+    // window._SSR_HYDRATED_DATA. All three carry the same
+    // loaderData.video_<id>/page.videoInfoRes.item_list[0] shape
+    // (or videoInfoRes / app.videoInfoRes / aweme.detail).
+    // Cover is taken from video.cover only; a global "origincover"
+    // search would hit avatars and BGM art.
+    static let douyinJsExtractor = """
+    (function(){
+      try {
+        function findItem(o) {
+          if (!o || typeof o !== 'object') return null;
+          if (o.videoInfoRes && o.videoInfoRes.item_list && o.videoInfoRes.item_list.length) return o.videoInfoRes.item_list[0];
+          if (o.app && o.app.videoInfoRes && o.app.videoInfoRes.item_list && o.app.videoInfoRes.item_list.length) return o.app.videoInfoRes.item_list[0];
+          if (o.loaderData && typeof o.loaderData === 'object') {
+            var ks = Object.keys(o.loaderData);
+            for (var k = 0; k < ks.length; k++) {
+              var p = o.loaderData[ks[k]];
+              if (p && p.videoInfoRes && p.videoInfoRes.item_list && p.videoInfoRes.item_list.length) return p.videoInfoRes.item_list[0];
+            }
+          }
+          if (o.aweme && o.aweme.detail) return o.aweme.detail;
+          if (o.item_list && o.item_list.length) return o.item_list[0];
+          return null;
+        }
+        function toOut(item) {
+          var out = {title: item.desc || '', author: (item.author && item.author.nickname) || '', type: '', video: null, images: []};
+          var ims = item.images || [];
+          for (var i = 0; i < ims.length; i++) {
+            var u = (ims[i].url_list && ims[i].url_list[0]) || '';
+            if (u) out.images.push({url: u});
+          }
+          var v = item.video || null;
+          if (v && v.play_addr && v.play_addr.url_list && v.play_addr.url_list.length) {
+            var cover = '';
+            if (v.cover && v.cover.url_list && v.cover.url_list.length) cover = v.cover.url_list[0];
+            out.type = 'video';
+            out.video = {playAddrUrls: v.play_addr.url_list, coverUrl: cover, duration: v.duration || 0};
+          } else if (out.images.length) {
+            out.type = 'image';
+          }
+          return out;
+        }
+        var el = document.getElementById('RENDER_DATA');
+        if (el && el.textContent) {
+          try {
+            var rd = JSON.parse(decodeURIComponent(el.textContent));
+            var it = findItem(rd);
+            if (it) return JSON.stringify(toOut(it));
+          } catch (e1) {}
+        }
+        var states = [window._ROUTER_DATA, window._SSR_HYDRATED_DATA];
+        for (var s = 0; s < states.length; s++) {
+          var st = states[s];
+          if (!st) continue;
+          try { if (typeof st === 'string') st = JSON.parse(st); } catch (e2) { continue; }
+          var it2 = findItem(st);
+          if (it2) return JSON.stringify(toOut(it2));
+        }
+        return JSON.stringify({error: 'no_douyin_state'});
+      } catch (e) {
+        return JSON.stringify({error: 'js:' + String(e)});
+      }
+    })();
+    """
+
     // MARK: - Shared note -> MediaItem conversion
 
     // Converts one parsed note dict (from JS or from HTML __INITIAL_STATE__)
@@ -647,7 +948,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 if fileId.isEmpty && urlDefault.isEmpty && url.isEmpty { continue }
                 let resolved = resolveImageURLs(fileId: fileId, urlDefault: urlDefault, url: url)
                 if resolved.primary.isEmpty { continue }
-                out.append(MediaItem(id: "img-\(i)", kind: "image", primaryURL: resolved.primary, fallbackURL: urlDefault.isEmpty ? nil : urlDefault, thumbURL: resolved.thumb, duration: 0))
+                out.append(MediaItem(id: "img-\(i)", kind: "image", primaryURL: resolved.primary, fallbackURL: urlDefault.isEmpty ? nil : urlDefault, thumbURL: resolved.thumb, duration: 0, platform: "xhs"))
             }
         }
         var isVideo = false
@@ -667,7 +968,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             var thumb = cover
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
             if !resolved.primary.isEmpty {
-                out.append(MediaItem(id: "video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration))
+                out.append(MediaItem(id: "video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "xhs"))
             }
         }
         if out.isEmpty { return nil }
@@ -676,6 +977,14 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func handleParsedNote(_ dict: [String: Any]) {
         guard let parsed = noteToItems(dict) else {
+            fail("未找到图片或视频。")
+            return
+        }
+        finishParse(items: parsed.items, title: parsed.title, author: parsed.author, isVideo: parsed.isVideo)
+    }
+
+    func handleParsedDouyinNote(_ dict: [String: Any]) {
+        guard let parsed = douyinNormalizedToItems(dict) else {
             fail("未找到图片或视频。")
             return
         }
@@ -691,7 +1000,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         currentNote = NoteInfo(title: title, author: author, kind: kind, pageURL: pageURL)
         let videoCount = newItems.filter { $0.kind == "video" }.count
         let imageCount = newItems.count - videoCount
-        var info = kind
+        var info = currentPlatformLabel + " · " + kind
         if !title.isEmpty { info += " · " + title }
         if !author.isEmpty { info += " · 作者：" + author }
         info += " · 共 \(newItems.count) 个（图片 \(imageCount) / 视频 \(videoCount)）"
@@ -796,10 +1105,148 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         if images.isEmpty && videos.isEmpty { return nil }
         var out: [MediaItem] = []
         for (i, u) in images.enumerated() {
-            out.append(MediaItem(id: "scan-img-\(i)", kind: "image", primaryURL: u, fallbackURL: nil, thumbURL: u + "?imageView2/2/w/400/format/jpg", duration: 0))
+            out.append(MediaItem(id: "scan-img-\(i)", kind: "image", primaryURL: u, fallbackURL: nil, thumbURL: u + "?imageView2/2/w/400/format/jpg", duration: 0, platform: "xhs"))
         }
         for (i, u) in videos.enumerated() {
-            out.append(MediaItem(id: "scan-video-\(i)", kind: "video", primaryURL: u, fallbackURL: nil, thumbURL: images.first ?? "", duration: 0))
+            out.append(MediaItem(id: "scan-video-\(i)", kind: "video", primaryURL: u, fallbackURL: nil, thumbURL: images.first ?? "", duration: 0, platform: "xhs"))
+        }
+        return out
+    }
+
+    // MARK: - Fallback parse (Douyin): fetch page HTML
+
+    func fallbackDouyinParse(pageURL: String) {
+        guard let url = URL(string: pageURL), !pageURL.isEmpty else {
+            fail("解析失败，可能是链接过期，请重新复制。")
+            return
+        }
+        setStatus("正在直接读取抖音页面…")
+        var request = URLRequest(url: url)
+        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(douyinReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 25
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            guard let self = self else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let data = data, let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+                DispatchQueue.main.async { self.fail("解析失败，可能是链接过期，请重新复制。") }
+                return
+            }
+            if status == 404 || html.contains("视频不见了") || html.contains("该视频已被删除") {
+                DispatchQueue.main.async { self.fail("该视频私密、已删除或需登录。") }
+                return
+            }
+            if let note = self.douyinNoteFromHTML(html) {
+                DispatchQueue.main.async { self.handleParsedDouyinNote(note) }
+                return
+            }
+            if let scanned = self.scanDouyinHTML(html) {
+                DispatchQueue.main.async {
+                    self.finishParse(items: scanned, title: "", author: "", isVideo: scanned.contains(where: { $0.kind == "video" }))
+                }
+                return
+            }
+            DispatchQueue.main.async { self.fail("解析失败，可能是链接过期或抖音风控验证，请重新复制。") }
+        }.resume()
+    }
+
+    // Extract the Douyin page state from HTML: RENDER_DATA (URL-encoded
+    // JSON) first, then _ROUTER_DATA / _SSR_HYDRATED_DATA. Returns the
+    // same normalised shape the JS extractor returns.
+    // NOTE: the iesdouyin.com iteminfo API
+    // (web/api/v2/aweme/iteminfo/?item_ids=...) is deliberately NOT used:
+    // 2026 reports say it now needs login / signature / an anonymous
+    // ttwid cookie, so it is not a reliable anonymous fallback.
+    func douyinNoteFromHTML(_ html: String) -> [String: Any]? {
+        // RENDER_DATA: <script id="RENDER_DATA" type="application/json">%7B...%7D</script>
+        if let range = html.range(of: "<script id=\"RENDER_DATA\"") {
+            let rest = html[range.upperBound...]
+            if let gt = rest.firstIndex(of: ">"), let end = rest.range(of: "</script>")?.lowerBound {
+                let encoded = String(rest[rest.index(after: gt)..<end])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let decoded = encoded.removingPercentEncoding,
+                   let data = decoded.data(using: .utf8),
+                   let root = try? JSONSerialization.jsonObject(with: data, options: []),
+                   let rootDict = root as? [String: Any],
+                   let item = douyinItem(from: rootDict) {
+                    return normalizeDouyinItem(item)
+                }
+            }
+        }
+        // _ROUTER_DATA / _SSR_HYDRATED_DATA: window.X = {...}; — extract
+        // the object with a brace-matching scan (the payload contains
+        // nested objects, so a non-greedy regex would cut it short).
+        for name in ["_ROUTER_DATA", "_SSR_HYDRATED_DATA"] {
+            if let json = extractJSObject(html: html, variable: name),
+               let data = json.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: data, options: []),
+               let rootDict = root as? [String: Any],
+               let item = douyinItem(from: rootDict) {
+                return normalizeDouyinItem(item)
+            }
+        }
+        return nil
+    }
+
+    // Extract the JSON object assigned to `window.<variable> = {...};`
+    // from HTML by scanning braces (handles nested objects; tracks
+    // string state so braces inside strings do not end the scan).
+    func extractJSObject(html: String, variable: String) -> String? {
+        guard let varRange = html.range(of: "window." + variable) else { return nil }
+        let afterVar = html[varRange.upperBound...]
+        guard let eq = afterVar.firstIndex(of: "=") else { return nil }
+        let afterEq = afterVar[afterVar.index(after: eq)...]
+        guard let start = afterEq.firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var inString: Character? = nil
+        var escaped = false
+        var idx = start
+        while idx < afterEq.endIndex {
+            let c = afterEq[idx]
+            if let q = inString {
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == q { inString = nil }
+            } else if c == "\"" || c == "'" {
+                inString = c
+            } else if c == "{" {
+                depth += 1
+            } else if c == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(afterEq[start...idx])
+                }
+            }
+            idx = afterEq.index(after: idx)
+        }
+        return nil
+    }
+
+    // Last resort: scan the raw HTML for Douyin CDN media URLs.
+    func scanDouyinHTML(_ html: String) -> [MediaItem]? {
+        func scan(pattern: String) -> [String] {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+            let matches = regex.matches(in: html, options: [], range: NSRange(html.startIndex..., in: html))
+            var seen = Set<String>()
+            var out: [String] = []
+            for m in matches {
+                guard let r = Range(m.range, in: html) else { continue }
+                var s = String(html[r])
+                while let last = s.last, ".,;:!?)]\"'".contains(last) { s.removeLast() }
+                if seen.insert(s).inserted { out.append(s) }
+            }
+            return out
+        }
+        let videos = scan(pattern: "https://v[0-9]+-web\\.douyin\\.com/[^\"'\\s<>]+") + scan(pattern: "https://aweme\\.snssdk\\.com/[^\"'\\s<>]+")
+        let images = scan(pattern: "https://p[0-9]+-sign\\.douyinpic\\.com/[^\"'\\s<>]+")
+        if images.isEmpty && videos.isEmpty { return nil }
+        var out: [MediaItem] = []
+        for (i, u) in images.enumerated() {
+            out.append(MediaItem(id: "dy-scan-img-\(i)", kind: "image", primaryURL: u, fallbackURL: nil, thumbURL: u, duration: 0, platform: "douyin"))
+        }
+        for (i, u) in videos.enumerated() {
+            let clean = u.replacingOccurrences(of: "playwm", with: "play")
+            out.append(MediaItem(id: "dy-scan-video-\(i)", kind: "video", primaryURL: clean, fallbackURL: u, thumbURL: images.first ?? "", duration: 0, platform: "douyin"))
         }
         return out
     }
@@ -821,7 +1268,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.setStatus("没有相册保存权限，请在设置里允许本 App 添加照片。")
-                    self.showAlert(title: "需要相册权限", message: "请在“设置 → 小红书下载 → 照片”里允许添加照片，再回来保存。")
+                    self.showAlert(title: "需要相册权限", message: "请在“设置 → 小红书抖音下载 → 照片”里允许添加照片，再回来保存。")
                 }
                 return
             }
@@ -851,7 +1298,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 }
             }
         } else {
-            downloadDataWithFallback(primary: item.primaryURL, fallback: item.fallbackURL) { [weak self] data in
+            downloadDataWithFallback(primary: item.primaryURL, fallback: item.fallbackURL, platform: item.platform) { [weak self] data in
                 guard let self = self else { return }
                 guard let data = data else {
                     self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1)
@@ -865,19 +1312,19 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     // Download data, trying the primary URL first, then the fallback.
-    func downloadDataWithFallback(primary: String, fallback: String?, completion: @escaping (Data?) -> Void) {
-        fetchData(urlString: primary) { data in
+    func downloadDataWithFallback(primary: String, fallback: String?, platform: String = "xhs", completion: @escaping (Data?) -> Void) {
+        fetchData(urlString: primary, platform: platform) { data in
             if let data = data, !data.isEmpty { completion(data); return }
             guard let fallback = fallback, !fallback.isEmpty else { completion(nil); return }
-            self.fetchData(urlString: fallback, completion: completion)
+            self.fetchData(urlString: fallback, platform: platform, completion: completion)
         }
     }
 
-    func fetchData(urlString: String, completion: @escaping (Data?) -> Void) {
+    func fetchData(urlString: String, platform: String = "xhs", completion: @escaping (Data?) -> Void) {
         guard let url = URL(string: urlString) else { completion(nil); return }
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(xhsReferer, forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
         request.timeoutInterval = 60
         URLSession.shared.dataTask(with: request) { data, _, _ in
             completion(data)
@@ -886,21 +1333,21 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     // Download a video to a temp .mp4 file, primary then fallback.
     func downloadVideoFile(item: MediaItem, completion: @escaping (URL?) -> Void) {
-        downloadVideoURL(item.primaryURL) { [weak self] fileURL in
+        downloadVideoURL(item.primaryURL, platform: item.platform) { [weak self] fileURL in
             if let fileURL = fileURL { completion(fileURL); return }
             guard let self = self, let fallback = item.fallbackURL, !fallback.isEmpty else {
                 completion(nil)
                 return
             }
-            self.downloadVideoURL(fallback, completion: completion)
+            self.downloadVideoURL(fallback, platform: item.platform, completion: completion)
         }
     }
 
-    func downloadVideoURL(_ urlString: String, completion: @escaping (URL?) -> Void) {
+    func downloadVideoURL(_ urlString: String, platform: String = "xhs", completion: @escaping (URL?) -> Void) {
         guard let url = URL(string: urlString) else { completion(nil); return }
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(xhsReferer, forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
         request.timeoutInterval = 300
         URLSession.shared.downloadTask(with: request) { location, _, _ in
             guard let location = location else { completion(nil); return }
@@ -926,7 +1373,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func saveVideoFile(_ fileURL: URL, completion: @escaping (Bool) -> Void) {
         PHPhotoLibrary.shared().performChanges({
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(fileURL: fileURL)
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
         }, completionHandler: { ok, _ in completion(ok) })
     }
 }
