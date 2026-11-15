@@ -81,8 +81,33 @@ let redirectDelegate = RedirectPreservingDelegate()
 
 let mediaSession: URLSession = {
     let config = URLSessionConfiguration.default
+    // mediaSession must share the cookie store that syncWebViewCookies
+    // writes into (see below); without this the downloads go out without
+    // the page's session cookies.
+    config.httpCookieStorage = .shared
+    config.httpShouldSetCookies = true
     return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
 }()
+
+// Copy the hidden WKWebView's cookies into HTTPCookieStorage.shared,
+// which mediaSession reads from. WebKit keeps its own cookie store,
+// separate from URLSession's: after the note page loads, Douyin has set
+// session cookies (ttwid / __ac_nonce) that its play URLs are bound to,
+// and a download without them answers 403 even with the right headers.
+// Only platform cookies are copied; unrelated cookies are left alone.
+// Runs asynchronously; the extractor runs after this call is issued and
+// the downloads happen later at save time, so ordering is fine.
+func syncWebViewCookies(from webView: WKWebView) {
+    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+        let store = HTTPCookieStorage.shared
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            if domain.contains("douyin.com") || domain.contains("xhscdn.com") || domain.contains("xiaohongshu.com") {
+                store.setCookie(cookie)
+            }
+        }
+    }
+}
 
 // Build a media request with the desktop UA and the platform Referer.
 func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInterval = 60) -> URLRequest? {
@@ -92,6 +117,16 @@ func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInte
     request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
     request.timeoutInterval = timeout
     return request
+}
+
+// Human-readable file size for failure messages ("1.2 KB"), so an
+// invalid file can be told apart from a truncated download.
+func fileSizeText(_ fileURL: URL) -> String {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+          let size = attrs[.size] as? NSNumber else { return "未知大小" }
+    let bytes = size.intValue
+    if bytes < 1024 { return "\(bytes) B" }
+    return String(format: "%.1f KB", Double(bytes) / 1024.0)
 }
 
 // True when the file is bigger than 10 KB and bytes 4..<8 are "ftyp".
@@ -1084,6 +1119,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !webDone else { return }
+        // The page's session cookies are what Douyin binds its play URLs
+        // to; copy them into the shared store mediaSession uses, before
+        // parsing or downloading anything.
+        syncWebViewCookies(from: webView)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self, !self.webDone else { return }
             let js = self.currentPlatform == .douyin ? Self.douyinJsExtractor : Self.jsExtractor
@@ -1326,6 +1365,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             fail("解析失败，可能是链接过期，请重新复制。")
             return
         }
+        if let wv = self.webView { syncWebViewCookies(from: wv) }
         setStatus("正在直接读取笔记页面…")
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
@@ -1428,6 +1468,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             fail("解析失败，可能是链接过期，请重新复制。")
             return
         }
+        if let wv = self.webView { syncWebViewCookies(from: wv) }
         setStatus("正在直接读取抖音页面…")
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
@@ -1584,9 +1625,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
     }
 
-    func saveSequential(_ targets: [MediaItem], index: Int, success: Int, failed: Int) {
+    // firstFailure carries the first failure's stage + reason (e.g.
+    // "视频下载失败（HTTP 403，v26-web.douyin.com）") so the final alert
+    // says exactly where the save broke instead of only counting.
+    func saveSequential(_ targets: [MediaItem], index: Int, success: Int, failed: Int, firstFailure: String? = nil) {
         if index >= targets.count {
-            let message = "成功 \(success) 个，失败 \(failed) 个。"
+            var message = "成功 \(success) 个，失败 \(failed) 个。"
+            if let reason = firstFailure { message += "\n失败原因：\(reason)" }
             setStatus(message)
             showAlert(title: "保存完成", message: message)
             return
@@ -1594,87 +1639,133 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let item = targets[index]
         setStatus("正在保存 \(index + 1)/\(targets.count)")
         if item.kind == "video" {
-            downloadVideoFile(item: item) { [weak self] fileURL in
+            downloadVideoFile(item: item) { [weak self] fileURL, failure in
                 guard let self = self else { return }
                 guard let fileURL = fileURL else {
-                    self.setStatus("视频下载失败，链接可能已过期或被拦截，请重新复制链接再试。")
-                    self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1)
+                    let reason = failure ?? "视频下载失败，链接可能已过期或被拦截，请重新复制链接再试。"
+                    self.setStatus(reason)
+                    self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1, firstFailure: firstFailure ?? reason)
                     return
                 }
                 self.saveVideoFile(fileURL) { ok in
                     try? FileManager.default.removeItem(at: fileURL)
-                    if !ok { self.setStatus("保存到相册失败，视频文件无效或权限不足。") }
-                    self.saveSequential(targets, index: index + 1, success: success + (ok ? 1 : 0), failed: failed + (ok ? 0 : 1))
+                    var nextFailure = firstFailure
+                    if !ok {
+                        let reason = "保存到相册失败（系统拒绝）。"
+                        self.setStatus(reason)
+                        if nextFailure == nil { nextFailure = reason }
+                    }
+                    self.saveSequential(targets, index: index + 1, success: success + (ok ? 1 : 0), failed: failed + (ok ? 0 : 1), firstFailure: nextFailure)
                 }
             }
         } else {
-            downloadDataWithFallback(primary: item.primaryURL, fallback: item.fallbackURL, platform: item.platform) { [weak self] data in
+            downloadDataWithFallback(primary: item.primaryURL, fallback: item.fallbackURL, platform: item.platform) { [weak self] data, failure in
                 guard let self = self else { return }
                 guard let data = data else {
-                    self.setStatus("图片下载失败，链接可能已过期或被拦截，请重新复制链接再试。")
-                    self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1)
+                    let reason = failure ?? "图片下载失败，链接可能已过期或被拦截，请重新复制链接再试。"
+                    self.setStatus(reason)
+                    self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1, firstFailure: firstFailure ?? reason)
                     return
                 }
                 self.saveImageData(data) { ok in
-                    self.saveSequential(targets, index: index + 1, success: success + (ok ? 1 : 0), failed: failed + (ok ? 0 : 1))
+                    var nextFailure = firstFailure
+                    if !ok {
+                        let reason = "保存到相册失败（系统拒绝）。"
+                        self.setStatus(reason)
+                        if nextFailure == nil { nextFailure = reason }
+                    }
+                    self.saveSequential(targets, index: index + 1, success: success + (ok ? 1 : 0), failed: failed + (ok ? 0 : 1), firstFailure: nextFailure)
                 }
             }
         }
     }
 
     // Download data, trying the primary URL first, then the fallback.
-    func downloadDataWithFallback(primary: String, fallback: String?, platform: String = "xhs", completion: @escaping (Data?) -> Void) {
-        fetchData(urlString: primary, platform: platform) { data in
-            if let data = data, !data.isEmpty { completion(data); return }
-            guard let fallback = fallback, !fallback.isEmpty else { completion(nil); return }
-            self.fetchData(urlString: fallback, platform: platform, completion: completion)
+    // The completion carries a failure reason (stage + HTTP status +
+    // host only, never the full signed URL) when both attempts fail.
+    func downloadDataWithFallback(primary: String, fallback: String?, platform: String = "xhs", completion: @escaping (Data?, String?) -> Void) {
+        fetchData(urlString: primary, platform: platform) { data, failure in
+            if let data = data, !data.isEmpty { completion(data, nil); return }
+            guard let fallback = fallback, !fallback.isEmpty else { completion(nil, failure); return }
+            self.fetchData(urlString: fallback, platform: platform) { data, fallbackFailure in
+                if let data = data, !data.isEmpty { completion(data, nil); return }
+                completion(nil, fallbackFailure ?? failure)
+            }
         }
     }
 
-    func fetchData(urlString: String, platform: String = "xhs", completion: @escaping (Data?) -> Void) {
-        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 60) else { completion(nil); return }
+    func fetchData(urlString: String, platform: String = "xhs", completion: @escaping (Data?, String?) -> Void) {
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 60) else {
+            completion(nil, "图片下载失败（链接无效）")
+            return
+        }
+        let host = request.url?.host ?? "未知"
         mediaSession.dataTask(with: request) { data, response, _ in
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let data = data, !data.isEmpty else { completion(nil); return }
-            completion(data)
+            guard let http = response as? HTTPURLResponse else {
+                completion(nil, "图片下载失败（网络错误，\(host)）")
+                return
+            }
+            guard http.statusCode == 200, let data = data, !data.isEmpty else {
+                completion(nil, "图片下载失败（HTTP \(http.statusCode)，\(host)）")
+                return
+            }
+            completion(data, nil)
         }.resume()
     }
 
     // Download a video to a temp .mp4 file, primary then fallback.
-    func downloadVideoFile(item: MediaItem, completion: @escaping (URL?) -> Void) {
-        downloadVideoURL(item.primaryURL, platform: item.platform) { [weak self] fileURL in
-            if let fileURL = fileURL { completion(fileURL); return }
+    // The completion carries a failure reason when both attempts fail;
+    // when a fallback was tried and also failed, the reason says so.
+    func downloadVideoFile(item: MediaItem, completion: @escaping (URL?, String?) -> Void) {
+        downloadVideoURL(item.primaryURL, platform: item.platform) { [weak self] fileURL, failure in
+            if let fileURL = fileURL { completion(fileURL, nil); return }
             guard let self = self, let fallback = item.fallbackURL, !fallback.isEmpty else {
-                completion(nil)
+                completion(nil, failure)
                 return
             }
-            self.downloadVideoURL(fallback, platform: item.platform, completion: completion)
+            self.downloadVideoURL(fallback, platform: item.platform) { fileURL, fallbackFailure in
+                if let fileURL = fileURL { completion(fileURL, nil); return }
+                let reason = fallbackFailure ?? failure ?? "视频下载失败"
+                completion(nil, reason + "，已试备用链接")
+            }
         }
     }
 
-    func downloadVideoURL(_ urlString: String, platform: String = "xhs", completion: @escaping (URL?) -> Void) {
-        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 300) else { completion(nil); return }
+    func downloadVideoURL(_ urlString: String, platform: String = "xhs", completion: @escaping (URL?, String?) -> Void) {
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 300) else {
+            completion(nil, "视频下载失败（链接无效）")
+            return
+        }
+        let host = request.url?.host ?? "未知"
         mediaSession.downloadTask(with: request) { location, response, _ in
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let location = location else { completion(nil); return }
+            guard let http = response as? HTTPURLResponse else {
+                completion(nil, "视频下载失败（网络错误，\(host)）")
+                return
+            }
+            guard http.statusCode == 200, let location = location else {
+                completion(nil, "视频下载失败（HTTP \(http.statusCode)，\(host)）")
+                return
+            }
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension("mp4")
             do {
                 try FileManager.default.moveItem(at: location, to: dest)
             } catch {
-                completion(nil)
+                completion(nil, "视频下载失败（无法保存文件，\(host)）")
                 return
             }
             // Validate the file is really an MP4 before handing it to
             // Photos: a 403 error page would otherwise be saved as a
-            // broken .mp4 and fail the Photos save.
+            // broken .mp4 and fail the Photos save. The size in the
+            // message tells an error page apart from a truncated file.
             guard isValidMP4(dest) else {
+                let size = fileSizeText(dest)
                 try? FileManager.default.removeItem(at: dest)
-                completion(nil)
+                completion(nil, "视频下载失败（文件不是视频，仅 \(size)）")
                 return
             }
-            completion(dest)
+            completion(dest, nil)
         }.resume()
     }
 
