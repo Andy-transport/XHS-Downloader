@@ -2,7 +2,7 @@ import UIKit
 import WebKit
 import Photos
 
-// Universal download 1.0.0 build 3 — Swift + UIKit + WebKit + Photos.
+// Universal download 1.0.0 build 6 — Swift + UIKit + WebKit + Photos.
 // Flow: paste a Xiaohongshu or Douyin share text/link -> detect platform ->
 // resolve short links (xhslink / v.douyin.com) -> hidden WKWebView loads
 // the note page and extracts the embedded state (Xiaohongshu:
@@ -119,14 +119,19 @@ func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInte
     return request
 }
 
-// Human-readable file size for failure messages ("1.2 KB"), so an
-// invalid file can be told apart from a truncated download.
+// Human-readable byte count ("40.2 KB"), shared by fileSizeText and
+// the WebView download diagnostics, so an invalid file can be told
+// apart from a truncated download.
+func byteCountText(_ bytes: Int) -> String {
+    if bytes < 1024 { return "\(bytes) B" }
+    return String(format: "%.1f KB", Double(bytes) / 1024.0)
+}
+
+// Human-readable file size for failure messages ("1.2 KB").
 func fileSizeText(_ fileURL: URL) -> String {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
           let size = attrs[.size] as? NSNumber else { return "未知大小" }
-    let bytes = size.intValue
-    if bytes < 1024 { return "\(bytes) B" }
-    return String(format: "%.1f KB", Double(bytes) / 1024.0)
+    return byteCountText(size.intValue)
 }
 
 // True when the file is bigger than 10 KB and bytes 4..<8 are "ftyp".
@@ -138,6 +143,14 @@ func isValidMP4(_ fileURL: URL) -> Bool {
     defer { try? handle.close() }
     guard let header = try? handle.read(upToCount: 12), header.count >= 8 else { return false }
     return header[4] == 0x66 && header[5] == 0x74 && header[6] == 0x79 && header[7] == 0x70 // "ftyp"
+}
+
+// Data-based variant of isValidMP4 for bytes assembled in memory
+// (WebView download, build 6): bigger than 10 KB and bytes 4..<8 are
+// "ftyp". Same threshold and header check as the file version.
+func isValidMP4Data(_ data: Data) -> Bool {
+    guard data.count > 10 * 1024, data.count >= 8 else { return false }
+    return data[4] == 0x66 && data[5] == 0x74 && data[6] == 0x79 && data[7] == 0x70 // "ftyp"
 }
 
 enum SharePlatform: String {
@@ -500,6 +513,254 @@ class DashedBorderView: UIView {
     }
 }
 
+// MARK: - WebView video download (build 6)
+//
+// Douyin's CDN answers URLSession with a ~40 KB error/verification
+// page (HTTP 200, not an MP4) even with the right headers and the
+// page's cookies — build 5 proved both. The remaining path that works
+// like the browser is the WebView itself: it holds the page session
+// and fetches the video as the browser would. This downloader loads
+// the video URL in a second hidden WKWebView (same website data store
+// as the parse webView, so cookies carry over), then fetches the bytes
+// from the page's own JavaScript context and streams them back in
+// ~2 MB base64 chunks. The parse webView is never navigated away from
+// its page, and this downloader has its own navigation delegate, so
+// the parse flow is untouched.
+
+final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
+    // JS run in the download webView after the video URL loads: fetch
+    // the video from the page's own context (same-origin now, since the
+    // page IS the video host) with credentials included, then split the
+    // bytes into ~2 MB base64 chunks in window.__dlChunks, with
+    // window.__dlTotal (byte count), window.__dlDone (fetch finished)
+    // and window.__dlError (set when the fetch fails, with HTTP status).
+    // Written as a Swift multiline string; the JS itself uses no
+    // backslash-paren sequences, so no interpolation clash.
+    static let fetchJS = """
+    (function(){
+      try {
+        var url = location.href;
+        var v = document.querySelector('video');
+        if (v && v.currentSrc) url = v.currentSrc;
+        window.__dlChunks = [];
+        window.__dlTotal = 0;
+        window.__dlDone = false;
+        window.__dlError = '';
+        if (!url) { window.__dlError = 'no_url'; window.__dlDone = true; return 'no_url'; }
+        fetch(url, {credentials: 'include'}).then(function(r){
+          if (!r.ok) { window.__dlError = 'http_' + r.status; window.__dlDone = true; return null; }
+          return r.arrayBuffer();
+        }).then(function(buf){
+          if (buf == null) return;
+          window.__dlTotal = buf.byteLength;
+          var bytes = new Uint8Array(buf);
+          var CHUNK = 2 * 1024 * 1024;
+          for (var i = 0; i < bytes.length; i += CHUNK) {
+            var part = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+            var bin = '';
+            for (var j = 0; j < part.length; j += 0x8000) {
+              bin += String.fromCharCode.apply(null, part.subarray(j, Math.min(j + 0x8000, part.length)));
+            }
+            window.__dlChunks.push(btoa(bin));
+          }
+          window.__dlDone = true;
+        }).catch(function(e){
+          window.__dlError = 'fetch_' + String(e && e.message || e);
+          window.__dlDone = true;
+        });
+        return 'started';
+      } catch (e) {
+        window.__dlError = 'js_' + String(e);
+        window.__dlDone = true;
+        return 'error';
+      }
+    })();
+    """
+
+    // Chunk size the JS splits the video into (must match fetchJS).
+    private let chunkSize = 2 * 1024 * 1024
+    // Refuse videos over 500 MB: base64 chunking a file that big would
+    // take far too long and use far too much memory on a phone.
+    private let maxBytes = 500 * 1024 * 1024
+    // A large drama episode through base64 chunks is slow; 5 minutes.
+    private let timeoutSeconds: TimeInterval = 300
+
+    private var webView: WKWebView?
+    private var completion: ((URL?, String?) -> Void)?
+    private var finished = false
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var pollTimer: Timer?
+    private var expectedChunks = 0
+    private var nextChunk = 0
+    private var totalBytes = 0
+    private var data = Data()
+
+    // Load the video URL in a second hidden WKWebView that shares the
+    // parse webView's data store (cookies carry over), then fetch the
+    // bytes from the page's JavaScript context. All callbacks run on
+    // the main thread; completion is called exactly once.
+    func download(urlString: String, platform: String, from parseWebView: WKWebView, in parentView: UIView, completion: @escaping (URL?, String?) -> Void) {
+        guard let url = URL(string: urlString), !urlString.isEmpty else {
+            completion(nil, "视频下载失败（浏览器内下载也失败：链接无效）。")
+            return
+        }
+        self.completion = completion
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = parseWebView.configuration.websiteDataStore
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        wv.customUserAgent = xhsDesktopUA
+        wv.navigationDelegate = self
+        wv.alpha = 0
+        parentView.addSubview(wv)
+        self.webView = wv
+        var request = URLRequest(url: url)
+        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 60
+        wv.load(request)
+        let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器内下载也失败：超时）。") }
+        timeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+    }
+
+    // The video URL loaded: run the fetch script, then poll for the
+    // chunks until the fetch reports done (or an error).
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !finished, webView === self.webView else { return }
+        webView.evaluateJavaScript(Self.fetchJS) { [weak self] _, error in
+            guard let self = self, !self.finished else { return }
+            // No JavaScript context at all (a bare media document):
+            // polling would wait out the whole timeout, so fail fast.
+            if error != nil {
+                self.fail("视频下载失败（浏览器内下载也失败：页面脚本不可用）。")
+                return
+            }
+            self.pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+        }
+    }
+
+    // A failed load (network error, blocked URL) can surface here or
+    // as a provisional failure; either way the WebView path is done.
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !finished, webView === self.webView else { return }
+        fail("视频下载失败（浏览器内下载也失败：页面加载失败）。")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !finished, webView === self.webView else { return }
+        fail("视频下载失败（浏览器内下载也失败：页面加载失败）。")
+    }
+
+    // Poll the page for the fetch state: an error, an oversize total,
+    // or done with all chunks present. The fetch sets __dlTotal only
+    // after the bytes arrive and __dlDone only after every chunk is
+    // pushed, so "done" means the chunk array is complete.
+    private func poll() {
+        guard !finished, let wv = webView else { return }
+        wv.evaluateJavaScript("JSON.stringify({done: !!window.__dlDone, err: (window.__dlError || ''), total: (window.__dlTotal || 0), chunks: (window.__dlChunks ? window.__dlChunks.length : 0)})") { [weak self] result, _ in
+            guard let self = self, !self.finished else { return }
+            guard let s = result as? String,
+                  let d = s.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d, options: []),
+                  let dict = obj as? [String: Any] else { return }
+            let err = dict["err"] as? String ?? ""
+            if !err.isEmpty {
+                self.fail("视频下载失败（浏览器内下载也失败：\(err)）。")
+                return
+            }
+            let total = dict["total"] as? Int ?? 0
+            if total > self.maxBytes {
+                self.fail("视频下载失败（浏览器内下载也失败：文件过大）。")
+                return
+            }
+            guard dict["done"] as? Bool == true else { return }
+            self.totalBytes = total
+            self.expectedChunks = dict["chunks"] as? Int ?? 0
+            self.pollTimer?.invalidate()
+            self.pollTimer = nil
+            self.readNextChunk()
+        }
+    }
+
+    // Read one chunk at a time: decode its base64 into the buffer,
+    // then clear the chunk string in the page so the base64 and the
+    // assembled Data are not held in memory twice longer than needed.
+    private func readNextChunk() {
+        guard !finished else { return }
+        if nextChunk >= expectedChunks {
+            finishWithData()
+            return
+        }
+        guard let wv = webView else {
+            fail("视频下载失败（浏览器内下载也失败：读取失败）。")
+            return
+        }
+        let i = nextChunk
+        wv.evaluateJavaScript("window.__dlChunks[\(i)] || ''") { [weak self] result, _ in
+            guard let self = self, !self.finished else { return }
+            guard let b64 = result as? String, !b64.isEmpty, let bytes = Data(base64Encoded: b64) else {
+                self.fail("视频下载失败（浏览器内下载也失败：读取失败）。")
+                return
+            }
+            self.data.append(bytes)
+            wv.evaluateJavaScript("window.__dlChunks[\(i)] = '';")
+            self.nextChunk += 1
+            self.readNextChunk()
+        }
+    }
+
+    // All chunks read: the assembled bytes must really be an MP4
+    // before they are written out, same check as the URLSession path.
+    private func finishWithData() {
+        guard !finished else { return }
+        guard isValidMP4Data(data) else {
+            fail("视频下载失败（浏览器内下载也失败：文件不是视频，仅 \(byteCountText(data.count))）。")
+            return
+        }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mp4")
+        do {
+            try data.write(to: dest)
+        } catch {
+            fail("视频下载失败（浏览器内下载也失败：无法保存文件）。")
+            return
+        }
+        finish(fileURL: dest)
+    }
+
+    private func fail(_ reason: String) {
+        guard !finished else { return }
+        finished = true
+        cleanup()
+        completion?(nil, reason)
+        completion = nil
+    }
+
+    private func finish(fileURL: URL) {
+        guard !finished else { return }
+        finished = true
+        cleanup()
+        completion?(fileURL, nil)
+        completion = nil
+    }
+
+    private func cleanup() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.removeFromSuperview()
+        }
+        webView = nil
+        data = Data()
+    }
+}
+
 // MARK: - Main view controller
 
 class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextViewDelegate {
@@ -523,6 +784,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var openNoteButton: UIButton!
     var collectionView: UICollectionView!
     var webView: WKWebView!
+    var videoDownloader: WebViewVideoDownloader?
     var webTimeout: Timer?
     var webDone = false
 
@@ -1612,6 +1874,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             setStatus("请先在下面点选要保存的图片或视频。")
             return
         }
+        // Douyin may have refreshed its session cookies after parsing
+        // (e.g. via the late login popup); re-sync them into the shared
+        // store before downloading, so the download uses fresh cookies.
+        if let wv = webView { syncWebViewCookies(from: wv) }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard let self = self else { return }
             guard status == .authorized || status == .limited else {
@@ -1713,20 +1979,51 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }.resume()
     }
 
-    // Download a video to a temp .mp4 file, primary then fallback.
-    // The completion carries a failure reason when both attempts fail;
-    // when a fallback was tried and also failed, the reason says so.
+    // WebView video download (build 6): last resort when URLSession
+    // gets an error page from the CDN. The download webView shares the
+    // parse webView's data store, so the page's session carries over.
+    func downloadVideoViaWebView(urlString: String, platform: String, completion: @escaping (URL?, String?) -> Void) {
+        let downloader = WebViewVideoDownloader()
+        videoDownloader = downloader
+        downloader.download(urlString: urlString, platform: platform, from: webView, in: view) { [weak self] fileURL, failure in
+            self?.videoDownloader = nil
+            completion(fileURL, failure)
+        }
+    }
+
+    // Download a video to a temp .mp4 file, in order: URLSession
+    // primary, URLSession fallback, WebView download with the primary
+    // URL, WebView download with the fallback URL. The WebView path is
+    // last because it is slow (base64 chunks) but fetches as the
+    // browser would, which is what the CDN accepts. The completion
+    // carries the last failure's reason when every attempt fails.
     func downloadVideoFile(item: MediaItem, completion: @escaping (URL?, String?) -> Void) {
         downloadVideoURL(item.primaryURL, platform: item.platform) { [weak self] fileURL, failure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
-            guard let self = self, let fallback = item.fallbackURL, !fallback.isEmpty else {
-                completion(nil, failure)
-                return
-            }
-            self.downloadVideoURL(fallback, platform: item.platform) { fileURL, fallbackFailure in
+            guard let self = self else { completion(nil, failure); return }
+            self.tryVideoFallbacks(item: item, sessionFailure: failure, completion: completion)
+        }
+    }
+
+    private func tryVideoFallbacks(item: MediaItem, sessionFailure: String?, completion: @escaping (URL?, String?) -> Void) {
+        guard let fallback = item.fallbackURL, !fallback.isEmpty else {
+            // No fallback URL: URLSession primary failed, go straight
+            // to the WebView download with the primary URL.
+            downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform, completion: completion)
+            return
+        }
+        downloadVideoURL(fallback, platform: item.platform) { [weak self] fileURL, fallbackFailure in
+            if let fileURL = fileURL { completion(fileURL, nil); return }
+            guard let self = self else { completion(nil, fallbackFailure ?? sessionFailure); return }
+            // URLSession got an error page from both URLs: try the
+            // WebView download, which fetches as the browser would.
+            self.downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform) { [weak self] fileURL, webFailure in
                 if let fileURL = fileURL { completion(fileURL, nil); return }
-                let reason = fallbackFailure ?? failure ?? "视频下载失败"
-                completion(nil, reason + "，已试备用链接")
+                guard let self = self else { completion(nil, webFailure); return }
+                self.downloadVideoViaWebView(urlString: fallback, platform: item.platform) { fileURL, webFallbackFailure in
+                    if let fileURL = fileURL { completion(fileURL, nil); return }
+                    completion(nil, webFallbackFailure ?? webFailure ?? fallbackFailure ?? sessionFailure ?? "视频下载失败")
+                }
             }
         }
     }

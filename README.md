@@ -2,7 +2,7 @@
 
 在小红书或抖音里复制一条笔记 / 视频的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
 
-- 应用名：Universal download，版本 1.0.0（build 5）
+- 应用名：Universal download，版本 1.0.0（build 6）
 - 包名：com.andytransport.xhsdownloader
 - 仓库：Andy-transport/XHS-Downloader
 
@@ -44,3 +44,4 @@ GitHub Actions（macOS）跑 `bash build.sh`：用 `swiftc` 编译 Swift（不�
 - build 3：按设计图重做界面（浅灰页面、大标题、白色输入卡片、红色液态玻璃解析按钮、虚线空状态、灰色保存按钮），应用名改为 Universal download；两个大按钮用 Apple 原生 Liquid Glass（`UIButton.Configuration.glass()`，iOS 26+，低版本用纯色按钮兜底）。
 - build 4：修抖音视频保存失败（真机上 1 个视频「成功 0 个，失败 1 个」）：下载层加了一个重定向保留头部的 URLSession（跨域名重定向时把 User-Agent 和 Referer 重新带上，不再被 CDN 以 403 拒绝）；`fetchData` / `downloadVideoURL` 现在会检查 HTTP 状态码（只接受 200），视频下完后校验确实是 MP4（大于 10 KB 且第 5–8 字节为 `ftyp`），不是就当作失败、走备用地址；抖音封面取不到 `video.cover` 时改用 `origin_cover` / `dynamic_cover`；下载或保存失败时状态栏会说明原因（链接过期 / 被拦截、文件无效 / 权限不足）。
 - build 5：抖音视频换新链接再试还是「成功 0 个，失败 1 个」，说明不是链接过期、也不是跳转丢请求头。最可能的原因是抖音的播放地址绑定了浏览会话：隐藏的内置浏览器里有抖音的会话 Cookie（`ttwid` / `__ac_nonce`），而 URLSession 用的是另一套 Cookie 存取，下载时没有这些 Cookie 还是会被拒绝。这一版在笔记页加载完后把内置浏览器的 Cookie（只取 `douyin.com` / `xhscdn.com` / `xiaohongshu.com` 的）同步到下载用的共享 Cookie 存储，下载会话明确使用这份存储；另外保存失败时现在会说清卡在哪一步（下载 HTTP 状态码 + 域名、文件不是视频及大小、相册拒绝），最后的完成提示里也会附上第一个失败原因，方便定位。
+- build 6：第五版的诊断终于说清了真相——「视频下载失败（文件不是视频，仅 40.2 KB），已试备用链接」：主地址和备用地址都返回 HTTP 200，但拿到的都是约 40 KB 的错误页，说明抖音的 CDN 只认浏览器里的会话，URLSession 再怎么加请求头和 Cookie 也拿不到视频。这一版加了浏览器内下载兜底：URLSession 两条地址都失败后，用第二个隐藏内置浏览器（和解析用的浏览器共用 Cookie 存储）直接打开视频地址，在页面里用 `fetch`（带凭证）把视频读成字节，再按约 2 MB 一块、base64 编码传回 App，拼好后校验确实是 MP4 才存相册；超过 500 MB 的视频直接拒绝，避免内存爆炸。另外点「保存」前会重新同步一次浏览器 Cookie，以防解析后抖音又换了会话。注意：几百 MB 的长剧集走这条路会比较慢、比较占内存；如果抖音连浏览器里的 `fetch` 也拦住（跨域或验证页），这条路也会失败，失败原因会写在完成提示里。
