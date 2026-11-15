@@ -44,7 +44,20 @@ struct MediaItem {
     // URL, then download_addr URLs. For XHS video: primary + fallback.
     // Empty for images and for items built before build 8 — the
     // download loop falls back to primaryURL/fallbackURL then.
-    let videoURLs: [String] = []
+    let videoURLs: [String]
+    // Explicit init (build 8 fix): the build-8 run failed with
+    // "extra argument 'videoURLs' in call" at both call sites that
+    // pass it, so the memberwise init is not relied on anymore.
+    init(id: String, kind: String, primaryURL: String, fallbackURL: String?, thumbURL: String, duration: Double, platform: String, videoURLs: [String] = []) {
+        self.id = id
+        self.kind = kind
+        self.primaryURL = primaryURL
+        self.fallbackURL = fallbackURL
+        self.thumbURL = thumbURL
+        self.duration = duration
+        self.platform = platform
+        self.videoURLs = videoURLs
+    }
 }
 
 struct NoteInfo {
@@ -895,14 +908,31 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
             .appendingPathExtension("mp4")
     }
 
-    func webView(_ webView: WKWebView, download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+    // Destination decision (build-8 fix): in the iOS 26 SDK this
+    // protocol method requires the completion handler to be
+    // @MainActor @Sendable — the plain (URL?) -> Void signature the
+    // first build-8 code used does not conform, so the run failed.
+    // The method is @MainActor so the @MainActor closure can be
+    // called directly. The async variant is implemented too, so the
+    // type conforms whichever form the SDK treats as required.
+    @MainActor
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
         guard !finished else { completionHandler(nil); return }
         completionHandler(dest)
     }
 
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
+        guard !finished else { return nil }
+        return dest
+    }
+
     // The download finished: the file must really be an MP4 before
     // it is handed to Photos, same check as the other paths.
-    func webView(_ webView: WKWebView, download: WKDownload, didFinish: ()) {
+    // (Build-8 fix: the first code wrote this as
+    // webView(_:download:didFinish:), which is not a
+    // WKDownloadDelegate method at all, so it would never have been
+    // called; the real method is downloadDidFinish.)
+    func downloadDidFinish(_ download: WKDownload) {
         guard !finished else { return }
         guard let dest = dest, isValidMP4(dest) else {
             let size = dest.map { fileSizeText($0) } ?? "未知大小"
@@ -914,7 +944,10 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
         finish(fileURL: dest)
     }
 
-    func webView(_ webView: WKWebView, download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+    // (Build-8 fix: same naming mistake as didFinish — the real
+    // method is download(_:didFailWithError:resumeData:), with no
+    // webView: label.)
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         guard !finished else { return }
         fail("视频下载失败（浏览器下载失败，错误 \((error as NSError).code)）。")
     }
