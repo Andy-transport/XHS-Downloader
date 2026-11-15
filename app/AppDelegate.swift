@@ -39,6 +39,12 @@ struct MediaItem {
     let thumbURL: String
     let duration: Double // seconds, 0 when unknown
     let platform: String // "xhs" or "douyin" (drives the Referer header)
+    // All video URL candidates, in try order (build 8). For Douyin:
+    // every play_addr URL's play variant, then every original playwm
+    // URL, then download_addr URLs. For XHS video: primary + fallback.
+    // Empty for images and for items built before build 8 — the
+    // download loop falls back to primaryURL/fallbackURL then.
+    let videoURLs: [String] = []
 }
 
 struct NoteInfo {
@@ -127,6 +133,28 @@ func byteCountText(_ bytes: Int) -> String {
     return String(format: "%.1f KB", Double(bytes) / 1024.0)
 }
 
+// Short sanitized preview of a downloaded file's first bytes, for
+// failure messages: the first ~80 printable characters with
+// non-printables stripped. It only tells whether the "video" is an
+// HTML page, a JSON error, or something else — never a URL or a long
+// body, so no signed URL can leak into the alert.
+func contentPreviewText(_ data: Data) -> String {
+    let text = String(decoding: data.prefix(512), as: UTF8.self)
+    let printable = text.unicodeScalars
+        .filter { $0.value >= 0x20 && $0.value != 0x7F && $0.value != 0xFFFD }
+        .map(String.init).joined()
+    let trimmed = printable.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty else { return "" }
+    return "，内容开头：" + String(trimmed.prefix(80))
+}
+
+func contentPreviewText(_ fileURL: URL) -> String {
+    guard let handle = try? FileHandle(forReadingFrom: fileURL),
+          let head = try? handle.read(upToCount: 512) else { return "" }
+    defer { try? handle.close() }
+    return contentPreviewText(head)
+}
+
 // Human-readable file size for failure messages ("1.2 KB").
 func fileSizeText(_ fileURL: URL) -> String {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
@@ -192,6 +220,26 @@ func resolveDouyinVideoURLs(_ urls: [String]) -> (primary: String, fallback: Str
         return (first.replacingOccurrences(of: "playwm", with: "play"), first)
     }
     return (first, nil)
+}
+
+// All Douyin video URL candidates, in try order (build 8): every
+// play_addr URL's watermark-free (playwm->play) variant first, then
+// every original playwm URL, then download_addr URLs (the ones
+// Douyin's own app uses for saving). Deduplicated, empties dropped.
+// The extractor used to keep only the first url_list entry, so one
+// dead first host meant the whole save failed even when the other
+// CDN hosts in the list were fine.
+func resolveDouyinVideoCandidates(playURLs: [String], downloadURLs: [String] = []) -> [String] {
+    var out: [String] = []
+    func add(_ url: String) {
+        if !url.isEmpty && !out.contains(url) { out.append(url) }
+    }
+    for url in playURLs {
+        add(url.contains("playwm") ? url.replacingOccurrences(of: "playwm", with: "play") : url)
+    }
+    for url in playURLs { add(url) }
+    for url in downloadURLs { add(url) }
+    return out
 }
 
 // Extract the first http(s) URL from pasted share text. Trailing Chinese
@@ -370,13 +418,18 @@ func normalizeDouyinItem(_ item: [String: Any]) -> [String: Any] {
         var playURLs: [String] = []
         if let playAddr = video["play_addr"] as? [String: Any],
            let list = playAddr["url_list"] as? [String] { playURLs = list }
+        // download_addr is the URL Douyin's own app uses for saving;
+        // it is a separate source from play_addr and is tried after it.
+        var downloadURLs: [String] = []
+        if let downloadAddr = video["download_addr"] as? [String: Any],
+           let list = downloadAddr["url_list"] as? [String] { downloadURLs = list }
         var duration = video["duration"] as? Double ?? 0
         if duration == 0, let d = video["duration"] as? Int { duration = Double(d) }
         if duration > 1000 { duration /= 1000 }
         var cover = douyinFirstURL(video["cover"])
         if cover.isEmpty { cover = douyinFirstURL(video["origin_cover"]) }
         if cover.isEmpty { cover = douyinFirstURL(video["dynamic_cover"]) }
-        out["video"] = ["playAddrUrls": playURLs, "coverUrl": cover, "duration": duration]
+        out["video"] = ["playAddrUrls": playURLs, "downloadAddrUrls": downloadURLs, "coverUrl": cover, "duration": duration]
         out["type"] = playURLs.isEmpty ? (images.isEmpty ? "" : "image") : "video"
     } else {
         out["type"] = images.isEmpty ? "" : "image"
@@ -402,6 +455,8 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
     }
     if let video = dict["video"] as? [String: Any] {
         let playURLs = video["playAddrUrls"] as? [String] ?? []
+        let downloadURLs = video["downloadAddrUrls"] as? [String] ?? []
+        let candidates = resolveDouyinVideoCandidates(playURLs: playURLs, downloadURLs: downloadURLs)
         let resolved = resolveDouyinVideoURLs(playURLs)
         if !resolved.primary.isEmpty {
             isVideo = true
@@ -411,7 +466,7 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
             let cover = video["coverUrl"] as? String ?? ""
             var thumb = cover
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
-            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin"))
+            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates))
         }
     }
     if out.isEmpty { return nil }
@@ -725,7 +780,7 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
     private func finishWithData() {
         guard !finished else { return }
         guard isValidMP4Data(data) else {
-            fail("视频下载失败（浏览器内下载也失败：文件不是视频，仅 \(byteCountText(data.count))）。")
+            fail("视频下载失败（浏览器内下载也失败：文件不是视频，仅 \(byteCountText(data.count))\(contentPreviewText(data))）。")
             return
         }
         let dest = FileManager.default.temporaryDirectory
@@ -771,6 +826,139 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
     }
 }
 
+// WKDownload video download (build 8): final fallback after the
+// URLSession candidates and the JS-fetch WebView path both fail.
+// WebKit's own downloader is a genuinely different transport from
+// JS fetch — the same stack that would play the video in a browser.
+// Main thread only (build-7 rule); completion is called exactly once.
+final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownloadDelegate {
+    // A large drama episode through WebKit's loader is slow; 5 minutes.
+    private let timeoutSeconds: TimeInterval = 300
+
+    private var webView: WKWebView?
+    private var completion: ((URL?, String?) -> Void)?
+    private var finished = false
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var dest: URL?
+
+    // Load the video URL in a second hidden WKWebView that shares the
+    // parse webView's data store (cookies carry over), and turn the
+    // navigation into a WebKit download instead of a media page.
+    func download(urlString: String, platform: String, from parseWebView: WKWebView, in parentView: UIView, completion: @escaping (URL?, String?) -> Void) {
+        // WKWebView and UIView work must run on the main thread. The
+        // caller is reached from a URLSession completion handler, which
+        // runs on a background queue — creating the webView there
+        // crashed the app on save in build 6. Bounce to main first.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.download(urlString: urlString, platform: platform, from: parseWebView, in: parentView, completion: completion)
+            }
+            return
+        }
+        guard let url = URL(string: urlString), !urlString.isEmpty else {
+            completion(nil, "视频下载失败（浏览器下载失败：链接无效）。")
+            return
+        }
+        self.completion = completion
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = parseWebView.configuration.websiteDataStore
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        wv.customUserAgent = xhsDesktopUA
+        wv.navigationDelegate = self
+        wv.alpha = 0
+        parentView.addSubview(wv)
+        self.webView = wv
+        var request = URLRequest(url: url)
+        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 60
+        wv.load(request)
+        let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器下载失败：超时）。") }
+        timeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+    }
+
+    // The video navigation must become a download, not a media page.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard !finished, webView === self.webView else { decisionHandler(.cancel); return }
+        decisionHandler(.download)
+    }
+
+    // The navigation became a download: remember the destination so
+    // didFinish can validate the file, and take the download over.
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        guard !finished, webView === self.webView else { return }
+        download.delegate = self
+        dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mp4")
+    }
+
+    func webView(_ webView: WKWebView, download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        guard !finished else { completionHandler(nil); return }
+        completionHandler(dest)
+    }
+
+    // The download finished: the file must really be an MP4 before
+    // it is handed to Photos, same check as the other paths.
+    func webView(_ webView: WKWebView, download: WKDownload, didFinish: ()) {
+        guard !finished else { return }
+        guard let dest = dest, isValidMP4(dest) else {
+            let size = dest.map { fileSizeText($0) } ?? "未知大小"
+            let preview = dest.map { contentPreviewText($0) } ?? ""
+            if let dest = dest { try? FileManager.default.removeItem(at: dest) }
+            fail("视频下载失败（浏览器下载失败：文件不是视频，仅 \(size)\(preview)）。")
+            return
+        }
+        finish(fileURL: dest)
+    }
+
+    func webView(_ webView: WKWebView, download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        guard !finished else { return }
+        fail("视频下载失败（浏览器下载失败，错误 \((error as NSError).code)）。")
+    }
+
+    // A failed load (network error, blocked URL) can surface here or
+    // as a provisional failure; either way the WKDownload path is done.
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !finished, webView === self.webView else { return }
+        fail("视频下载失败（浏览器下载失败：页面加载失败）。")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard !finished, webView === self.webView else { return }
+        fail("视频下载失败（浏览器下载失败：页面加载失败）。")
+    }
+
+    private func fail(_ reason: String) {
+        guard !finished else { return }
+        finished = true
+        cleanup()
+        completion?(nil, reason)
+        completion = nil
+    }
+
+    private func finish(fileURL: URL) {
+        guard !finished else { return }
+        finished = true
+        cleanup()
+        completion?(fileURL, nil)
+        completion = nil
+    }
+
+    private func cleanup() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.removeFromSuperview()
+        }
+        webView = nil
+    }
+}
+
 // MARK: - Main view controller
 
 class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextViewDelegate {
@@ -795,6 +983,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var collectionView: UICollectionView!
     var webView: WKWebView!
     var videoDownloader: WebViewVideoDownloader?
+    var videoWKDownloader: WebViewVideoWKDownloader?
     var webTimeout: Timer?
     var webDone = false
 
@@ -1521,7 +1710,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             else if (v.origin_cover && v.origin_cover.url_list && v.origin_cover.url_list.length) cover = v.origin_cover.url_list[0];
             else if (v.dynamic_cover && v.dynamic_cover.url_list && v.dynamic_cover.url_list.length) cover = v.dynamic_cover.url_list[0];
             out.type = 'video';
-            out.video = {playAddrUrls: v.play_addr.url_list, coverUrl: cover, duration: v.duration || 0};
+            out.video = {playAddrUrls: v.play_addr.url_list, downloadAddrUrls: (v.download_addr && v.download_addr.url_list) || [], coverUrl: cover, duration: v.duration || 0};
           } else if (out.images.length) {
             out.type = 'image';
           }
@@ -1586,7 +1775,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             var thumb = cover
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
             if !resolved.primary.isEmpty {
-                out.append(MediaItem(id: "video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "xhs"))
+                var candidates = [resolved.primary]
+                if let fb = resolved.fallback, !fb.isEmpty, fb != resolved.primary { candidates.append(fb) }
+                out.append(MediaItem(id: "video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "xhs", videoURLs: candidates))
             }
         }
         if out.isEmpty { return nil }
@@ -2011,40 +2202,80 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
     }
 
-    // Download a video to a temp .mp4 file, in order: URLSession
-    // primary, URLSession fallback, WebView download with the primary
-    // URL, WebView download with the fallback URL. The WebView path is
-    // last because it is slow (base64 chunks) but fetches as the
-    // browser would, which is what the CDN accepts. The completion
-    // carries the last failure's reason when every attempt fails.
-    func downloadVideoFile(item: MediaItem, completion: @escaping (URL?, String?) -> Void) {
-        downloadVideoURL(item.primaryURL, platform: item.platform) { [weak self] fileURL, failure in
-            if let fileURL = fileURL { completion(fileURL, nil); return }
-            guard let self = self else { completion(nil, failure); return }
-            self.tryVideoFallbacks(item: item, sessionFailure: failure, completion: completion)
+    // WKDownload video download (build 8): final fallback, same
+    // main-thread rule as the fetch path (build 7 crash fix).
+    func downloadVideoViaWKDownload(urlString: String, platform: String, completion: @escaping (URL?, String?) -> Void) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.downloadVideoViaWKDownload(urlString: urlString, platform: platform, completion: completion)
+            }
+            return
+        }
+        let downloader = WebViewVideoWKDownloader()
+        videoWKDownloader = downloader
+        downloader.download(urlString: urlString, platform: platform, from: webView, in: view) { [weak self] fileURL, failure in
+            self?.videoWKDownloader = nil
+            completion(fileURL, failure)
         }
     }
 
-    private func tryVideoFallbacks(item: MediaItem, sessionFailure: String?, completion: @escaping (URL?, String?) -> Void) {
-        guard let fallback = item.fallbackURL, !fallback.isEmpty else {
-            // No fallback URL: URLSession primary failed, go straight
-            // to the WebView download with the primary URL.
-            downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform, completion: completion)
+    // Download a video to a temp .mp4 file, in order (build 8):
+    // 1. every URLSession candidate (Douyin: all play variants, then
+    //    all original playwm URLs, then download_addr; XHS: primary
+    //    + fallback), 2. WebView fetch with the primary URL, then the
+    //    fallback URL, 3. WKDownload with the primary URL. The
+    //    completion carries the last failure's reason when every
+    //    attempt fails.
+    func downloadVideoFile(item: MediaItem, completion: @escaping (URL?, String?) -> Void) {
+        var candidates = item.videoURLs
+        if candidates.isEmpty {
+            candidates = [item.primaryURL]
+            if let f = item.fallbackURL, !f.isEmpty, f != item.primaryURL { candidates.append(f) }
+        }
+        downloadVideoCandidates(candidates, index: 0, platform: item.platform, lastFailure: nil) { [weak self] fileURL, failure in
+            if let fileURL = fileURL { completion(fileURL, nil); return }
+            guard let self = self else { completion(nil, failure); return }
+            self.tryVideoWebViewThenWKDownload(item: item, sessionFailure: failure, completion: completion)
+        }
+    }
+
+    // Try the URLSession candidates one by one, in order, until one
+    // downloads a real MP4. The last failure is carried forward so
+    // the final alert can say what the last attempt hit.
+    private func downloadVideoCandidates(_ urls: [String], index: Int, platform: String, lastFailure: String?, completion: @escaping (URL?, String?) -> Void) {
+        guard index < urls.count else {
+            completion(nil, lastFailure ?? "视频下载失败")
             return
         }
-        downloadVideoURL(fallback, platform: item.platform) { [weak self] fileURL, fallbackFailure in
+        downloadVideoURL(urls[index], platform: platform) { [weak self] fileURL, failure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
-            guard let self = self else { completion(nil, fallbackFailure ?? sessionFailure); return }
-            // URLSession got an error page from both URLs: try the
-            // WebView download, which fetches as the browser would.
-            self.downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform) { [weak self] fileURL, webFailure in
-                if let fileURL = fileURL { completion(fileURL, nil); return }
-                guard let self = self else { completion(nil, webFailure); return }
-                self.downloadVideoViaWebView(urlString: fallback, platform: item.platform) { fileURL, webFallbackFailure in
+            guard let self = self else { completion(nil, failure); return }
+            self.downloadVideoCandidates(urls, index: index + 1, platform: platform, lastFailure: failure ?? lastFailure, completion: completion)
+        }
+    }
+
+    // URLSession exhausted every candidate: WebView fetch (primary,
+    // then fallback), then WKDownload (primary) as the last resort.
+    private func tryVideoWebViewThenWKDownload(item: MediaItem, sessionFailure: String?, completion: @escaping (URL?, String?) -> Void) {
+        downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform) { [weak self] fileURL, webFailure in
+            if let fileURL = fileURL { completion(fileURL, nil); return }
+            guard let self = self else { completion(nil, webFailure ?? sessionFailure); return }
+            if let fb = item.fallbackURL, !fb.isEmpty, fb != item.primaryURL {
+                self.downloadVideoViaWebView(urlString: fb, platform: item.platform) { [weak self] fileURL, webFallbackFailure in
                     if let fileURL = fileURL { completion(fileURL, nil); return }
-                    completion(nil, webFallbackFailure ?? webFailure ?? fallbackFailure ?? sessionFailure ?? "视频下载失败")
+                    guard let self = self else { completion(nil, webFallbackFailure ?? webFailure ?? sessionFailure); return }
+                    self.tryVideoWKDownload(item: item, priorFailure: webFallbackFailure ?? webFailure ?? sessionFailure, completion: completion)
                 }
+            } else {
+                self.tryVideoWKDownload(item: item, priorFailure: webFailure ?? sessionFailure, completion: completion)
             }
+        }
+    }
+
+    private func tryVideoWKDownload(item: MediaItem, priorFailure: String?, completion: @escaping (URL?, String?) -> Void) {
+        downloadVideoViaWKDownload(urlString: item.primaryURL, platform: item.platform) { fileURL, wkFailure in
+            if let fileURL = fileURL { completion(fileURL, nil); return }
+            completion(nil, wkFailure ?? priorFailure ?? "视频下载失败")
         }
     }
 
@@ -2078,8 +2309,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             // message tells an error page apart from a truncated file.
             guard isValidMP4(dest) else {
                 let size = fileSizeText(dest)
+                let preview = contentPreviewText(dest)
                 try? FileManager.default.removeItem(at: dest)
-                completion(nil, "视频下载失败（文件不是视频，仅 \(size)）")
+                completion(nil, "视频下载失败（文件不是视频，仅 \(size)\(preview)）")
                 return
             }
             completion(dest, nil)
