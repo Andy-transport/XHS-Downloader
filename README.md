@@ -1,8 +1,8 @@
-# 小红书抖音下载（XHS Downloader）
+# Universal download
 
 在小红书或抖音里复制一条笔记 / 视频的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
 
-- 应用名：小红书抖音下载，版本 1.0.0（build 2）
+- 应用名：Universal download，版本 1.0.0（build 3）
 - 包名：com.andytransport.xhsdownloader
 - 仓库：Andy-transport/XHS-Downloader
 
@@ -41,3 +41,4 @@ GitHub Actions（macOS）跑 `bash build.sh`：用 `swiftc` 编译 Swift（不�
 
 - build 1：只有小红书（图片 + 视频）。
 - build 2：加入抖音（视频 + 图文），应用名改为小红书抖音下载；修了一个编译错误（`creationRequestForAssetFromVideo(fileURL:)` 改为 `atFileURL:`）。
+- build 3：按设计图重做界面（浅灰页面、大标题、白色输入卡片、红色液态玻璃解析按钮、虚线空状态、灰色保存按钮），应用名改为 Universal download；两个大按钮用 Apple 原生 Liquid Glass（`UIButton.Configuration.glass()`，iOS 26+，低版本用纯色按钮兜底）。

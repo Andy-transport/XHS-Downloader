@@ -2,7 +2,7 @@ import UIKit
 import WebKit
 import Photos
 
-// 小红书抖音下载 (XHS Downloader) 1.0.0 build 2 — Swift + UIKit + WebKit + Photos.
+// Universal download 1.0.0 build 3 — Swift + UIKit + WebKit + Photos.
 // Flow: paste a Xiaohongshu or Douyin share text/link -> detect platform ->
 // resolve short links (xhslink / v.douyin.com) -> hidden WKWebView loads
 // the note page and extracts the embedded state (Xiaohongshu:
@@ -341,7 +341,7 @@ class MediaCell: UICollectionViewCell {
         checkView.text = "✓"
         checkView.textAlignment = .center
         checkView.textColor = .white
-        checkView.backgroundColor = UIColor(red: 1, green: 36.0 / 255.0, blue: 66.0 / 255.0, alpha: 1)
+        checkView.backgroundColor = UIColor(red: 200.0 / 255.0, green: 32.0 / 255.0, blue: 58.0 / 255.0, alpha: 1)
         checkView.layer.cornerRadius = 11
         checkView.clipsToBounds = true
         checkView.font = .boldSystemFont(ofSize: 14)
@@ -376,7 +376,7 @@ class MediaCell: UICollectionViewCell {
         imageView.image = image
         checkView.isHidden = !selected
         contentView.layer.borderWidth = selected ? 2 : 0
-        contentView.layer.borderColor = UIColor(red: 1, green: 36.0 / 255.0, blue: 66.0 / 255.0, alpha: 1).cgColor
+        contentView.layer.borderColor = UIColor(red: 200.0 / 255.0, green: 32.0 / 255.0, blue: 58.0 / 255.0, alpha: 1).cgColor
         var badge = item.kind == "video" ? "视频" : "图片"
         if item.kind == "video", item.duration > 0 {
             let s = Int(item.duration)
@@ -386,10 +386,43 @@ class MediaCell: UICollectionViewCell {
     }
 }
 
+// Dashed-border empty-state box from the design screenshot. A plain
+// CALayer border cannot dash, so the outline is a CAShapeLayer whose path
+// follows the view's bounds.
+class DashedBorderView: UIView {
+    private let shape = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        shape.fillColor = UIColor.clear.cgColor
+        shape.strokeColor = UIColor(red: 0.78, green: 0.78, blue: 0.80, alpha: 1).cgColor
+        shape.lineWidth = 1.5
+        shape.lineDashPattern = [6, 4]
+        layer.addSublayer(shape)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        shape.frame = bounds
+        shape.path = UIBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerRadius: 24).cgPath
+    }
+}
+
 // MARK: - Main view controller
 
-class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
-    let xhsRed = UIColor(red: 1, green: 36.0 / 255.0, blue: 66.0 / 255.0, alpha: 1)
+class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextViewDelegate {
+    // Accent red sampled from the design screenshot's 解析下载 button.
+    let accentRed = UIColor(red: 200.0 / 255.0, green: 32.0 / 255.0, blue: 58.0 / 255.0, alpha: 1)
+    // Page / card / control colors from the same screenshot (#F6F6F8 page,
+    // white card, #E5E4EA disabled-save gray), with dark-mode variants.
+    let pageBackground = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.11, alpha: 1) : UIColor(red: 246.0 / 255.0, green: 246.0 / 255.0, blue: 248.0 / 255.0, alpha: 1) }
+    let cardBackground = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.17, alpha: 1) : .white }
+    let saveGray = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.23, alpha: 1) : UIColor(red: 229.0 / 255.0, green: 228.0 / 255.0, blue: 234.0 / 255.0, alpha: 1) }
+    let saveDisabledText = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.78, alpha: 1) : UIColor(red: 85.0 / 255.0, green: 85.0 / 255.0, blue: 90.0 / 255.0, alpha: 1) }
+    let clearGray = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.78, alpha: 1) : UIColor(red: 74.0 / 255.0, green: 74.0 / 255.0, blue: 78.0 / 255.0, alpha: 1) }
+    let dividerColor = UIColor { t in t.userInterfaceStyle == .dark ? UIColor(white: 0.22, alpha: 1) : UIColor(red: 232.0 / 255.0, green: 232.0 / 255.0, blue: 236.0 / 255.0, alpha: 1) }
 
     var linkTextView: UITextView!
     var statusLabel: UILabel!
@@ -410,136 +443,346 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var currentPlatformLabel = "小红书"
     var thumbCache = NSCache<NSString, UIImage>()
     var isParsing = false
+    var placeholderLabel: UILabel!
+    var emptyStateView: UIView!
+    var infoRow: UIStackView!
+    var parseBackingView: UIView!
+    var saveBackingView: UIView!
+    var collectionHeightConstraint: NSLayoutConstraint!
+    var scrollView: UIScrollView!
+    var lastGridWidth: CGFloat = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = pageBackground
         setupUI()
         setupHiddenWebView()
     }
 
-    func makeButton(title: String, bg: UIColor, fg: UIColor) -> UIButton {
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let w = view.bounds.width
+        if w != lastGridWidth {
+            lastGridWidth = w
+            updateCollectionHeight()
+        }
+    }
+
+    // MARK: - Buttons
+
+    // Plain text button (清空 / 粘贴 / 全选 / 打开原笔记): no background,
+    // just colored bold text, as in the design screenshot.
+    func makeTextButton(title: String, color: UIColor) -> UIButton {
         let b = UIButton(type: .system)
         b.setTitle(title, for: .normal)
-        b.titleLabel?.font = .boldSystemFont(ofSize: 16)
-        b.backgroundColor = bg
-        b.setTitleColor(fg, for: .normal)
-        b.layer.cornerRadius = 10
+        b.titleLabel?.font = .boldSystemFont(ofSize: 19)
+        b.setTitleColor(color, for: .normal)
         b.translatesAutoresizingMaskIntoConstraints = false
-        b.heightAnchor.constraint(equalToConstant: 46).isActive = true
         return b
     }
 
+    // Big button shell: a tinted rounded backing view with the real button
+    // on top. On iOS 26+ the button is true Apple Liquid Glass
+    // (UIButton.Configuration.glass()); the backing color shows through the
+    // glass and tints it. Below iOS 26 the backing is hidden and the button
+    // is a plain solid button of the same frame and tint.
+    func makeGlassButton(title: String) -> (container: UIView, button: UIButton, backing: UIView) {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        let backing = UIView()
+        backing.layer.cornerRadius = 20
+        backing.clipsToBounds = true
+        backing.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(backing)
+        let button = UIButton(type: .system)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(button)
+        NSLayoutConstraint.activate([
+            backing.topAnchor.constraint(equalTo: container.topAnchor),
+            backing.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            backing.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            backing.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            button.topAnchor.constraint(equalTo: container.topAnchor),
+            button.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            button.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            container.heightAnchor.constraint(equalToConstant: 64),
+        ])
+        return (container, button, backing)
+    }
+
+    func applyGlass(_ button: UIButton, title: String, foreground: UIColor) {
+        if #available(iOS 26.0, *) {
+            var config = UIButton.Configuration.glass()
+            config.title = title
+            config.baseForegroundColor = foreground
+            config.cornerStyle = .large
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var attrs = incoming
+                attrs.font = .boldSystemFont(ofSize: 20)
+                return attrs
+            }
+            button.configuration = config
+            button.backgroundColor = .clear
+        } else {
+            button.configuration = nil
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .boldSystemFont(ofSize: 20)
+            button.setTitleColor(foreground, for: .normal)
+            button.layer.cornerRadius = 20
+            button.clipsToBounds = true
+        }
+    }
+
+    // Sets a big button's tint + text color. Glass path: tint lives on the
+    // backing view behind the glass. Pre-26 fallback: tint is the button's
+    // own background and the backing is hidden.
+    func styleBigButton(_ button: UIButton, backing: UIView, tint: UIColor, foreground: UIColor, title: String) {
+        backing.backgroundColor = tint
+        if #available(iOS 26.0, *) {
+            backing.isHidden = false
+            applyGlass(button, title: title, foreground: foreground)
+        } else {
+            backing.isHidden = true
+            button.backgroundColor = tint
+            applyGlass(button, title: title, foreground: foreground)
+        }
+    }
+
     func setupUI() {
+        let scrollView = UIScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+        self.scrollView = scrollView
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .fill
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(stack)
+
+        // 1. Big title: the app's new name.
         let titleLabel = UILabel()
-        titleLabel.text = "小红书抖音下载"
-        titleLabel.font = .boldSystemFont(ofSize: 22)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(titleLabel)
+        titleLabel.text = "Universal download"
+        titleLabel.font = .boldSystemFont(ofSize: 32)
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.75
+        stack.addArrangedSubview(titleLabel)
+        stack.setCustomSpacing(6, after: titleLabel)
+
+        // 2. Subtitle.
+        let subtitleLabel = UILabel()
+        subtitleLabel.text = "粘贴分享链接，解析后保存到相册"
+        subtitleLabel.font = .systemFont(ofSize: 17)
+        subtitleLabel.textColor = .secondaryLabel
+        stack.addArrangedSubview(subtitleLabel)
+        stack.setCustomSpacing(20, after: subtitleLabel)
+
+        // 3. White input card: text view + divider + 清空 / 粘贴 row.
+        let cardView = UIView()
+        cardView.backgroundColor = cardBackground
+        cardView.layer.cornerRadius = 24
+        cardView.layer.shadowColor = UIColor.black.cgColor
+        cardView.layer.shadowOpacity = 0.06
+        cardView.layer.shadowOffset = CGSize(width: 0, height: 2)
+        cardView.layer.shadowRadius = 10
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(cardView)
 
         linkTextView = UITextView()
-        linkTextView.font = .systemFont(ofSize: 15)
-        linkTextView.layer.borderWidth = 1
-        linkTextView.layer.borderColor = UIColor.systemGray3.cgColor
-        linkTextView.layer.cornerRadius = 10
-        linkTextView.text = ""
+        linkTextView.delegate = self
+        linkTextView.font = .systemFont(ofSize: 19)
+        linkTextView.backgroundColor = .clear
+        linkTextView.textContainerInset = UIEdgeInsets(top: 18, left: 16, bottom: 8, right: 16)
+        linkTextView.textContainer.lineFragmentPadding = 0
         linkTextView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(linkTextView)
+        cardView.addSubview(linkTextView)
 
-        let pasteButton = makeButton(title: "粘贴", bg: UIColor.systemGray5, fg: .label)
-        pasteButton.addTarget(self, action: #selector(didTapPaste), for: .touchUpInside)
-        let clearButton = makeButton(title: "清空", bg: UIColor.systemGray5, fg: .label)
+        placeholderLabel = UILabel()
+        placeholderLabel.text = "在这里粘贴小红书或抖音的分享链接"
+        placeholderLabel.font = .systemFont(ofSize: 19)
+        placeholderLabel.textColor = .placeholderText
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(placeholderLabel)
+
+        let divider = UIView()
+        divider.backgroundColor = dividerColor
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(divider)
+
+        let clearButton = makeTextButton(title: "清空", color: clearGray)
         clearButton.addTarget(self, action: #selector(didTapClear), for: .touchUpInside)
-        parseButton = makeButton(title: "解析下载", bg: xhsRed, fg: .white)
+        let pasteButton = makeTextButton(title: "粘贴", color: accentRed)
+        pasteButton.addTarget(self, action: #selector(didTapPaste), for: .touchUpInside)
+        let cardButtonRow = UIStackView(arrangedSubviews: [UIView(), clearButton, pasteButton])
+        cardButtonRow.axis = .horizontal
+        cardButtonRow.spacing = 28
+        cardButtonRow.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(cardButtonRow)
+
+        NSLayoutConstraint.activate([
+            cardView.heightAnchor.constraint(equalToConstant: 190),
+            linkTextView.topAnchor.constraint(equalTo: cardView.topAnchor),
+            linkTextView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
+            linkTextView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
+            linkTextView.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -8),
+            placeholderLabel.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 18),
+            placeholderLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            placeholderLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+            divider.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            divider.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+            divider.bottomAnchor.constraint(equalTo: cardButtonRow.topAnchor),
+            cardButtonRow.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            cardButtonRow.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -12),
+            cardButtonRow.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -6),
+            cardButtonRow.heightAnchor.constraint(equalToConstant: 44),
+        ])
+
+        // 4. Big red Liquid Glass parse button.
+        let parse = makeGlassButton(title: "解析下载")
+        parseButton = parse.button
+        parseBackingView = parse.backing
         parseButton.addTarget(self, action: #selector(didTapParse), for: .touchUpInside)
+        styleBigButton(parseButton, backing: parseBackingView, tint: accentRed, foreground: .white, title: "解析下载")
+        stack.addArrangedSubview(parse.container)
+        stack.setCustomSpacing(10, after: parse.container)
 
-        let topRow = UIStackView(arrangedSubviews: [pasteButton, clearButton, parseButton])
-        topRow.axis = .horizontal
-        topRow.spacing = 10
-        topRow.distribution = .fillEqually
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(topRow)
-
+        // 5. Status line.
         statusLabel = UILabel()
         statusLabel.text = "在小红书或抖音点分享 → 复制链接，粘贴到上面，再点解析下载。"
-        statusLabel.font = .systemFont(ofSize: 14)
+        statusLabel.font = .systemFont(ofSize: 16)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(statusLabel)
+        stack.addArrangedSubview(statusLabel)
+        stack.setCustomSpacing(20, after: statusLabel)
 
+        // 6. Note info + open-original-note (only after a successful parse).
         infoLabel = UILabel()
-        infoLabel.text = ""
         infoLabel.font = .systemFont(ofSize: 14)
+        infoLabel.textColor = .secondaryLabel
         infoLabel.numberOfLines = 0
-        infoLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(infoLabel)
+        openNoteButton = makeTextButton(title: "打开原笔记", color: accentRed)
+        openNoteButton.titleLabel?.font = .boldSystemFont(ofSize: 15)
+        openNoteButton.addTarget(self, action: #selector(didTapOpenNote), for: .touchUpInside)
+        infoRow = UIStackView(arrangedSubviews: [infoLabel, openNoteButton])
+        infoRow.axis = .horizontal
+        infoRow.spacing = 12
+        infoRow.alignment = .center
+        infoRow.isHidden = true
+        stack.addArrangedSubview(infoRow)
+        stack.setCustomSpacing(12, after: infoRow)
 
+        // 7. Section header: 解析结果 + 全选.
+        let sectionLabel = UILabel()
+        sectionLabel.text = "解析结果"
+        sectionLabel.font = .boldSystemFont(ofSize: 24)
+        selectAllButton = makeTextButton(title: "全选", color: accentRed)
+        selectAllButton.addTarget(self, action: #selector(didTapSelectAll), for: .touchUpInside)
+        let headerRow = UIStackView(arrangedSubviews: [sectionLabel, UIView(), selectAllButton])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        stack.addArrangedSubview(headerRow)
+        stack.setCustomSpacing(12, after: headerRow)
+
+        // 8. Empty state (dashed box) — replaced by the grid once parsed.
+        emptyStateView = DashedBorderView()
+        emptyStateView.translatesAutoresizingMaskIntoConstraints = false
+        let emptyLabel = UILabel()
+        emptyLabel.text = "解析成功的图片和视频会显示在这里"
+        emptyLabel.font = .systemFont(ofSize: 17)
+        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.textAlignment = .center
+        emptyLabel.numberOfLines = 0
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyStateView.addSubview(emptyLabel)
+        NSLayoutConstraint.activate([
+            emptyLabel.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor),
+            emptyLabel.leadingAnchor.constraint(equalTo: emptyStateView.leadingAnchor, constant: 24),
+            emptyLabel.trailingAnchor.constraint(equalTo: emptyStateView.trailingAnchor, constant: -24),
+            emptyStateView.heightAnchor.constraint(equalToConstant: 230),
+        ])
+        stack.addArrangedSubview(emptyStateView)
+        stack.setCustomSpacing(20, after: emptyStateView)
+
+        // 9. Thumbnail grid (hidden until results exist).
         let layout = UICollectionViewFlowLayout()
         layout.minimumInteritemSpacing = 8
         layout.minimumLineSpacing = 8
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
+        collectionView.isScrollEnabled = false
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(MediaCell.self, forCellWithReuseIdentifier: "MediaCell")
         collectionView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(collectionView)
+        collectionView.isHidden = true
+        stack.addArrangedSubview(collectionView)
+        collectionHeightConstraint = collectionView.heightAnchor.constraint(equalToConstant: 0)
+        collectionHeightConstraint.isActive = true
+        stack.setCustomSpacing(20, after: collectionView)
 
-        selectAllButton = makeButton(title: "全选", bg: UIColor.systemGray5, fg: .label)
-        selectAllButton.addTarget(self, action: #selector(didTapSelectAll), for: .touchUpInside)
-        saveButton = makeButton(title: "保存选中到相册 (0)", bg: xhsRed, fg: .white)
+        // 10. Big save button (gray glass at 0 selected, red glass once selected).
+        let save = makeGlassButton(title: "保存选中到相册 (0)")
+        saveButton = save.button
+        saveBackingView = save.backing
         saveButton.addTarget(self, action: #selector(didTapSave), for: .touchUpInside)
-        let bottomRow = UIStackView(arrangedSubviews: [selectAllButton, saveButton])
-        bottomRow.axis = .horizontal
-        bottomRow.spacing = 10
-        bottomRow.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomRow)
+        styleBigButton(saveButton, backing: saveBackingView, tint: saveGray, foreground: saveDisabledText, title: "保存选中到相册 (0)")
+        stack.addArrangedSubview(save.container)
+        stack.setCustomSpacing(12, after: save.container)
 
-        openNoteButton = makeButton(title: "打开原笔记", bg: UIColor.systemGray5, fg: .label)
-        openNoteButton.addTarget(self, action: #selector(didTapOpenNote), for: .touchUpInside)
-        openNoteButton.isHidden = true
-        view.addSubview(openNoteButton)
-
-        let noteLabel = UILabel()
-        noteLabel.text = "仅供个人保存，请尊重原作者，不要商用转载。"
-        noteLabel.font = .systemFont(ofSize: 12)
-        noteLabel.textColor = .secondaryLabel
-        noteLabel.textAlignment = .center
-        noteLabel.numberOfLines = 0
-        noteLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(noteLabel)
+        // 11. Footer disclaimer.
+        let footerLabel = UILabel()
+        footerLabel.text = "仅供个人保存，请尊重原作者，不要商用转载。"
+        footerLabel.font = .systemFont(ofSize: 14)
+        footerLabel.textColor = .secondaryLabel
+        footerLabel.textAlignment = .center
+        footerLabel.numberOfLines = 0
+        stack.addArrangedSubview(footerLabel)
 
         NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            linkTextView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
-            linkTextView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            linkTextView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            linkTextView.heightAnchor.constraint(equalToConstant: 96),
-            topRow.topAnchor.constraint(equalTo: linkTextView.bottomAnchor, constant: 10),
-            topRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            topRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            statusLabel.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 10),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            infoLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
-            infoLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            infoLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            collectionView.topAnchor.constraint(equalTo: infoLabel.bottomAnchor, constant: 8),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            bottomRow.topAnchor.constraint(equalTo: collectionView.bottomAnchor, constant: 10),
-            bottomRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            bottomRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            openNoteButton.topAnchor.constraint(equalTo: bottomRow.bottomAnchor, constant: 10),
-            openNoteButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            openNoteButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            noteLabel.topAnchor.constraint(equalTo: openNoteButton.bottomAnchor, constant: 10),
-            noteLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            noteLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            noteLabel.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
+            stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -24),
+            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -16),
+            stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -48),
         ])
+
+        updatePlaceholder()
+        updateResultsVisibility()
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        updatePlaceholder()
+    }
+
+    func updatePlaceholder() {
+        placeholderLabel.isHidden = !(linkTextView.text ?? "").isEmpty
+    }
+
+    func updateResultsVisibility() {
+        let empty = items.isEmpty
+        emptyStateView.isHidden = !empty
+        collectionView.isHidden = empty
+        updateCollectionHeight()
+    }
+
+    func updateCollectionHeight() {
+        guard !items.isEmpty else {
+            collectionHeightConstraint.constant = 0
+            return
+        }
+        let width = view.bounds.width - 48
+        let cell = (width - 16) / 3
+        let rows = ceil(CGFloat(items.count) / 3.0)
+        collectionHeightConstraint.constant = rows * cell + (rows - 1) * 8
     }
 
     func setupHiddenWebView() {
@@ -593,7 +836,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     func updateSaveButton() {
-        saveButton.setTitle("保存选中到相册 (\(selectedIDs.count))", for: .normal)
+        let n = selectedIDs.count
+        let title = "保存选中到相册 (\(n))"
+        if n == 0 {
+            styleBigButton(saveButton, backing: saveBackingView, tint: saveGray, foreground: saveDisabledText, title: title)
+        } else {
+            styleBigButton(saveButton, backing: saveBackingView, tint: accentRed, foreground: .white, title: title)
+        }
     }
 
     // MARK: - Top buttons
@@ -601,6 +850,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     @objc func didTapPaste() {
         if let s = UIPasteboard.general.string, !s.isEmpty {
             linkTextView.text = s
+            updatePlaceholder()
             setStatus("已粘贴，点解析下载。")
         } else {
             setStatus("剪贴板里没有文字，先去小红书或抖音复制链接。")
@@ -613,8 +863,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         selectedIDs.removeAll()
         currentNote = nil
         infoLabel.text = ""
-        openNoteButton.isHidden = true
+        infoRow.isHidden = true
         updateSaveButton()
+        updatePlaceholder()
+        updateResultsVisibility()
         collectionView.reloadData()
         setStatus("已清空。")
     }
@@ -1005,8 +1257,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         if !author.isEmpty { info += " · 作者：" + author }
         info += " · 共 \(newItems.count) 个（图片 \(imageCount) / 视频 \(videoCount)）"
         infoLabel.text = info
-        openNoteButton.isHidden = false
+        infoRow.isHidden = false
         updateSaveButton()
+        updateResultsVisibility()
         collectionView.reloadData()
         setStatus("解析成功，已默认全选，点“保存选中到相册”即可保存。")
     }
@@ -1268,7 +1521,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.setStatus("没有相册保存权限，请在设置里允许本 App 添加照片。")
-                    self.showAlert(title: "需要相册权限", message: "请在“设置 → 小红书抖音下载 → 照片”里允许添加照片，再回来保存。")
+                    self.showAlert(title: "需要相册权限", message: "请在“设置 → Universal download → 照片”里允许添加照片，再回来保存。")
                 }
                 return
             }
