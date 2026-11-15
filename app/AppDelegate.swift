@@ -54,6 +54,57 @@ let xhsDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 let xhsReferer = "https://www.xiaohongshu.com/"
 let douyinReferer = "https://www.douyin.com/"
 
+// MARK: - Redirect-preserving downloads (build 4)
+//
+// Douyin/XHS media hosts redirect across hosts (e.g. v*-web.douyin.com
+// -> aweme.snssdk.com), and URLSession drops custom headers (User-Agent,
+// Referer) on cross-host redirects, so the CDN answers 403 and the error
+// page was saved as if it were the media file. This delegate re-applies
+// the original request's headers to every redirect, and the shared session
+// below is used by all media downloads (fetchData, downloadVideoURL, and
+// the thumbnail load).
+
+final class RedirectPreservingDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        var redirected = request
+        if let ua = task.originalRequest?.value(forHTTPHeaderField: "User-Agent") {
+            redirected.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if let referer = task.originalRequest?.value(forHTTPHeaderField: "Referer") {
+            redirected.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        completionHandler(redirected)
+    }
+}
+
+let redirectDelegate = RedirectPreservingDelegate()
+
+let mediaSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+}()
+
+// Build a media request with the desktop UA and the platform Referer.
+func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInterval = 60) -> URLRequest? {
+    guard let url = URL(string: urlString) else { return nil }
+    var request = URLRequest(url: url)
+    request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+    request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+    request.timeoutInterval = timeout
+    return request
+}
+
+// True when the file is bigger than 10 KB and bytes 4..<8 are "ftyp".
+// A 403 error page saved as .mp4 fails this check.
+func isValidMP4(_ fileURL: URL) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+          let size = attrs[.size] as? NSNumber, size.intValue > 10 * 1024,
+          let handle = try? FileHandle(forReadingFrom: fileURL) else { return false }
+    defer { try? handle.close() }
+    guard let header = try? handle.read(upToCount: 12), header.count >= 8 else { return false }
+    return header[4] == 0x66 && header[5] == 0x74 && header[6] == 0x79 && header[7] == 0x70 // "ftyp"
+}
+
 enum SharePlatform: String {
     case xiaohongshu = "xhs"
     case douyin = "douyin"
@@ -252,7 +303,8 @@ func douyinFirstURL(_ obj: Any?) -> String {
 // Normalise one raw Douyin aweme detail dict into the same shape the
 // JS extractor returns: title / author / type / video{playAddrUrls,
 // coverUrl, duration(seconds)} / images[{url}]. Cover is taken from
-// video.cover only — never from a global "origincover" search (that
+// video.cover, falling back to video.origin_cover then
+// video.dynamic_cover — never from a global "origincover" search (that
 // hits avatars and BGM art). Douyin durations are milliseconds.
 func normalizeDouyinItem(_ item: [String: Any]) -> [String: Any] {
     var out: [String: Any] = [:]
@@ -273,7 +325,10 @@ func normalizeDouyinItem(_ item: [String: Any]) -> [String: Any] {
         var duration = video["duration"] as? Double ?? 0
         if duration == 0, let d = video["duration"] as? Int { duration = Double(d) }
         if duration > 1000 { duration /= 1000 }
-        out["video"] = ["playAddrUrls": playURLs, "coverUrl": douyinFirstURL(video["cover"]), "duration": duration]
+        var cover = douyinFirstURL(video["cover"])
+        if cover.isEmpty { cover = douyinFirstURL(video["origin_cover"]) }
+        if cover.isEmpty { cover = douyinFirstURL(video["dynamic_cover"]) }
+        out["video"] = ["playAddrUrls": playURLs, "coverUrl": cover, "duration": duration]
         out["type"] = playURLs.isEmpty ? (images.isEmpty ? "" : "image") : "video"
     } else {
         out["type"] = images.isEmpty ? "" : "image"
@@ -805,11 +860,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let item = items[indexPath.item]
         let cached = thumbCache.object(forKey: item.thumbURL as NSString)
         cell.configure(item: item, image: cached, selected: selectedIDs.contains(item.id))
-        if cached == nil, let url = URL(string: item.thumbURL) {
-            var thumbRequest = URLRequest(url: url)
-            thumbRequest.setValue(item.platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
-            thumbRequest.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: thumbRequest) { [weak self] data, _, _ in
+        if cached == nil, let thumbRequest = mediaRequest(urlString: item.thumbURL, platform: item.platform, timeout: 60) {
+            mediaSession.dataTask(with: thumbRequest) { [weak self] data, _, _ in
                 guard let self = self, let data = data, let image = UIImage(data: data) else { return }
                 self.thumbCache.setObject(image, forKey: item.thumbURL as NSString)
                 DispatchQueue.main.async {
@@ -1123,8 +1175,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // window._SSR_HYDRATED_DATA. All three carry the same
     // loaderData.video_<id>/page.videoInfoRes.item_list[0] shape
     // (or videoInfoRes / app.videoInfoRes / aweme.detail).
-    // Cover is taken from video.cover only; a global "origincover"
-    // search would hit avatars and BGM art.
+    // Cover is taken from video.cover, falling back to
+    // video.origin_cover then video.dynamic_cover; a global
+    // "origincover" search would hit avatars and BGM art.
     static let douyinJsExtractor = """
     (function(){
       try {
@@ -1154,6 +1207,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
           if (v && v.play_addr && v.play_addr.url_list && v.play_addr.url_list.length) {
             var cover = '';
             if (v.cover && v.cover.url_list && v.cover.url_list.length) cover = v.cover.url_list[0];
+            else if (v.origin_cover && v.origin_cover.url_list && v.origin_cover.url_list.length) cover = v.origin_cover.url_list[0];
+            else if (v.dynamic_cover && v.dynamic_cover.url_list && v.dynamic_cover.url_list.length) cover = v.dynamic_cover.url_list[0];
             out.type = 'video';
             out.video = {playAddrUrls: v.play_addr.url_list, coverUrl: cover, duration: v.duration || 0};
           } else if (out.images.length) {
@@ -1542,11 +1597,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             downloadVideoFile(item: item) { [weak self] fileURL in
                 guard let self = self else { return }
                 guard let fileURL = fileURL else {
+                    self.setStatus("视频下载失败，链接可能已过期或被拦截，请重新复制链接再试。")
                     self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1)
                     return
                 }
                 self.saveVideoFile(fileURL) { ok in
                     try? FileManager.default.removeItem(at: fileURL)
+                    if !ok { self.setStatus("保存到相册失败，视频文件无效或权限不足。") }
                     self.saveSequential(targets, index: index + 1, success: success + (ok ? 1 : 0), failed: failed + (ok ? 0 : 1))
                 }
             }
@@ -1554,6 +1611,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             downloadDataWithFallback(primary: item.primaryURL, fallback: item.fallbackURL, platform: item.platform) { [weak self] data in
                 guard let self = self else { return }
                 guard let data = data else {
+                    self.setStatus("图片下载失败，链接可能已过期或被拦截，请重新复制链接再试。")
                     self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1)
                     return
                 }
@@ -1574,12 +1632,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     func fetchData(urlString: String, platform: String = "xhs", completion: @escaping (Data?) -> Void) {
-        guard let url = URL(string: urlString) else { completion(nil); return }
-        var request = URLRequest(url: url)
-        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
-        request.timeoutInterval = 60
-        URLSession.shared.dataTask(with: request) { data, _, _ in
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 60) else { completion(nil); return }
+        mediaSession.dataTask(with: request) { data, response, _ in
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data, !data.isEmpty else { completion(nil); return }
             completion(data)
         }.resume()
     }
@@ -1597,22 +1653,28 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     func downloadVideoURL(_ urlString: String, platform: String = "xhs", completion: @escaping (URL?) -> Void) {
-        guard let url = URL(string: urlString) else { completion(nil); return }
-        var request = URLRequest(url: url)
-        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
-        request.timeoutInterval = 300
-        URLSession.shared.downloadTask(with: request) { location, _, _ in
-            guard let location = location else { completion(nil); return }
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 300) else { completion(nil); return }
+        mediaSession.downloadTask(with: request) { location, response, _ in
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let location = location else { completion(nil); return }
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension("mp4")
             do {
                 try FileManager.default.moveItem(at: location, to: dest)
-                completion(dest)
             } catch {
                 completion(nil)
+                return
             }
+            // Validate the file is really an MP4 before handing it to
+            // Photos: a 403 error page would otherwise be saved as a
+            // broken .mp4 and fail the Photos save.
+            guard isValidMP4(dest) else {
+                try? FileManager.default.removeItem(at: dest)
+                completion(nil)
+                return
+            }
+            completion(dest)
         }.resume()
     }
 

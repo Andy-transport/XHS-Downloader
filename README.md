@@ -2,7 +2,7 @@
 
 在小红书或抖音里复制一条笔记 / 视频的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
 
-- 应用名：Universal download，版本 1.0.0（build 3）
+- 应用名：Universal download，版本 1.0.0（build 4）
 - 包名：com.andytransport.xhsdownloader
 - 仓库：Andy-transport/XHS-Downloader
 
@@ -19,7 +19,7 @@
 App 用一个隐藏的内置浏览器打开笔记页，读页面里嵌的数据：
 
 - 小红书：`window.__INITIAL_STATE__`，拿到原图地址（`sns-img-bd.xhscdn.com`）和视频原片地址。原图本身是没有水印的，水印是小红书 App 在你长按保存时才加上去的，所以下下来就是干净的原图。
-- 抖音：页面里的 `RENDER_DATA`（URL 编码的 JSON），其次是 `window._ROUTER_DATA` / `window._SSR_HYDRATED_DATA`，路径是 `loaderData.video_<id>/page.videoInfoRes.item_list[0]`，视频播放地址取 `video.play_addr.url_list`，把里面的 `playwm` 换成 `play` 得到无水印流（原 `playwm` 地址留作备用）；图文取 `images[].url_list`；封面只取 `video.cover`。
+- 抖音：页面里的 `RENDER_DATA`（URL 编码的 JSON），其次是 `window._ROUTER_DATA` / `window._SSR_HYDRATED_DATA`，路径是 `loaderData.video_<id>/page.videoInfoRes.item_list[0]`，视频播放地址取 `video.play_addr.url_list`，把里面的 `playwm` 换成 `play` 得到无水印流（原 `playwm` 地址留作备用）；图文取 `images[].url_list`；封面取 `video.cover`，取不到时用 `video.origin_cover` / `video.dynamic_cover`。
 
 如果内置浏览器解析失败，会改成直接下载页面 HTML 再解析；再失败就直接在页面里扫 CDN 地址（小红书 `sns-img` / `sns-video-bd`，抖音 `v*-web.douyin.com` / `aweme.snssdk.com` / `p*-sign.douyinpic.com`）。
 
@@ -42,3 +42,4 @@ GitHub Actions（macOS）跑 `bash build.sh`：用 `swiftc` 编译 Swift（不�
 - build 1：只有小红书（图片 + 视频）。
 - build 2：加入抖音（视频 + 图文），应用名改为小红书抖音下载；修了一个编译错误（`creationRequestForAssetFromVideo(fileURL:)` 改为 `atFileURL:`）。
 - build 3：按设计图重做界面（浅灰页面、大标题、白色输入卡片、红色液态玻璃解析按钮、虚线空状态、灰色保存按钮），应用名改为 Universal download；两个大按钮用 Apple 原生 Liquid Glass（`UIButton.Configuration.glass()`，iOS 26+，低版本用纯色按钮兜底）。
+- build 4：修抖音视频保存失败（真机上 1 个视频「成功 0 个，失败 1 个」）：下载层加了一个重定向保留头部的 URLSession（跨域名重定向时把 User-Agent 和 Referer 重新带上，不再被 CDN 以 403 拒绝）；`fetchData` / `downloadVideoURL` 现在会检查 HTTP 状态码（只接受 200），视频下完后校验确实是 MP4（大于 10 KB 且第 5–8 字节为 `ftyp`），不是就当作失败、走备用地址；抖音封面取不到 `video.cover` 时改用 `origin_cover` / `dynamic_cover`；下载或保存失败时状态栏会说明原因（链接过期 / 被拦截、文件无效 / 权限不足）。
