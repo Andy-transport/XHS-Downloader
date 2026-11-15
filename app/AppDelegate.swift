@@ -911,19 +911,16 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
     // Destination decision (build-8 fix): in the iOS 26 SDK this
     // protocol method requires the completion handler to be
     // @MainActor @Sendable — the plain (URL?) -> Void signature the
-    // first build-8 code used does not conform, so the run failed.
+    // first build-8 code used does not conform, so run #8 failed.
     // The method is @MainActor so the @MainActor closure can be
-    // called directly. The async variant is implemented too, so the
-    // type conforms whichever form the SDK treats as required.
+    // called directly. Only this one variant may exist: the async
+    // form is the compiler's synthesized alternative of the same
+    // requirement, and implementing both makes them collide on the
+    // same Objective-C selector (run #9 failed on exactly that).
     @MainActor
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
         guard !finished else { completionHandler(nil); return }
         completionHandler(dest)
-    }
-
-    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
-        guard !finished else { return nil }
-        return dest
     }
 
     // The download finished: the file must really be an MP4 before
