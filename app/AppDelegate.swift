@@ -2109,12 +2109,15 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         // (e.g. via the late login popup); re-sync them into the shared
         // store before downloading, so the download uses fresh cookies.
         if let wv = webView { syncWebViewCookies(from: wv) }
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+        // Full photo access (build 9): the user asked for the app to be
+        // able to access Photos, not add-only. .authorized and
+        // .limited both allow saving, so either grant proceeds.
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] status in
             guard let self = self else { return }
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.setStatus("没有相册保存权限，请在设置里允许本 App 添加照片。")
-                    self.showAlert(title: "需要相册权限", message: "请在“设置 → Universal download → 照片”里允许添加照片，再回来保存。")
+                    self.setStatus("没有相册访问权限，请在设置里允许本 App 访问照片。")
+                    self.showAlert(title: "需要相册权限", message: "请在“设置 → Universal download → 照片”里允许访问照片，再回来保存。")
                 }
                 return
             }
