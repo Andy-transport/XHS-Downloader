@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 18 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 19 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -190,7 +190,7 @@ let douyinSession: URLSession = {
     let config = URLSessionConfiguration.default
     config.httpCookieStorage = nil
     config.httpShouldSetCookies = false
-    config.httpShouldAcceptCookies = .never
+    config.httpCookieAcceptPolicy = .never
     return URLSession(configuration: config)
 }()
 
@@ -1129,10 +1129,17 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
     // webView(_:download:didFinish:), which is not a
     // WKDownloadDelegate method at all, so it would never have been
     // called; the real method is downloadDidFinish.)
-    // Download fraction for the save progress % (build 17).
+    // Download fraction for the save progress % (build 17). When
+    // the server does not report a total size, report the bytes
+    // written as a negative MB value so the UI can show MB
+    // instead of a % (build 19).
     func download(_ download: WKDownload, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard !finished, totalBytesExpectedToWrite > 0 else { return }
-        progress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        guard !finished else { return }
+        if totalBytesExpectedToWrite > 0 {
+            progress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        } else if totalBytesWritten > 0 {
+            progress?(-Double(totalBytesWritten) / 1048576.0)
+        }
     }
 
     func downloadDidFinish(_ download: WKDownload) {
@@ -1402,7 +1409,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         cardView.addSubview(cardButtonRow)
 
         NSLayoutConstraint.activate([
-            cardView.heightAnchor.constraint(equalToConstant: 190),
+            cardView.heightAnchor.constraint(equalToConstant: 140),
             linkTextView.topAnchor.constraint(equalTo: cardView.topAnchor),
             linkTextView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor),
             linkTextView.trailingAnchor.constraint(equalTo: cardView.trailingAnchor),
@@ -1437,11 +1444,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         stack.addArrangedSubview(platformRow)
         stack.setCustomSpacing(12, after: platformRow)
 
-        // 4. Big red Liquid Glass parse button.
+        // 4. Big Liquid Glass parse button (system blue, build 19).
         let parse = makeGlassButton(title: "解析下载")
         parseButton = parse.button
         parseButton.addTarget(self, action: #selector(didTapParse), for: .touchUpInside)
-        styleBigButton(parseButton, tint: accentRed, foreground: .white, title: "解析下载", prominent: true)
+        styleBigButton(parseButton, tint: .systemBlue, foreground: .white, title: "解析下载", prominent: true)
         stack.addArrangedSubview(parse.container)
         stack.setCustomSpacing(10, after: parse.container)
 
@@ -2750,7 +2757,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             var stageText = ""
             downloadVideoFile(item: item, quality: item.platform == "douyin" ? selectedQuality : nil, progress: { [weak self] fraction in
                 guard let self = self else { return }
-                if stageText.isEmpty {
+                if fraction < 0 {
+                    self.setStatus("正在保存 \(index + 1)/\(targets.count)（\(stageText) \(String(format: "%.1f", -fraction)) MB）")
+                } else if stageText.isEmpty {
                     self.setStatus(self.saveProgressText(index: index, total: targets.count, fraction: fraction))
                 } else {
                     let pct = Int(((Double(index) + min(max(fraction, 0), 1)) / Double(targets.count)) * 100)
