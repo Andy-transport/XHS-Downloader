@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 15 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 16 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -632,7 +632,7 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
             let audioURLs = dict["audioUrls"] as? [String] ?? []
             let audioTitle = dict["audioTitle"] as? String ?? ""
-            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates, audioURLs: audioURLs, audioTitle: audioTitle, qualityURLs: douyinQualityURLMap(playURLs: playURLs)))
+            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates, audioURLs: audioURLs, audioTitle: audioTitle, qualityURLs: douyinQualityURLMap(playURLs: playURLs + candidates)))
         }
     }
     if out.isEmpty { return nil }
@@ -1195,6 +1195,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var audioButton: UIButton!
     var qualityControl: UISegmentedControl!
     var qualityRow: UIStackView!
+    var platformControl: UISegmentedControl!
     var selectAllButton: UIButton!
     var openNoteButton: UIButton!
     var collectionView: UICollectionView!
@@ -1396,6 +1397,23 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             cardButtonRow.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -6),
             cardButtonRow.heightAnchor.constraint(equalToConstant: 44),
         ])
+
+        // 3b. Platform selector (build 16): 自动 keeps URL
+        // auto-detect; picking 小红书/抖音/快手 forces that platform's
+        // parse route. Native segmented control.
+        let platformLabel = UILabel()
+        platformLabel.text = "平台"
+        platformLabel.font = .systemFont(ofSize: 17)
+        platformLabel.textColor = .label
+        platformControl = UISegmentedControl(items: ["自动", "小红书", "抖音", "快手"])
+        platformControl.selectedSegmentIndex = 0
+        platformControl.translatesAutoresizingMaskIntoConstraints = false
+        let platformRow = UIStackView(arrangedSubviews: [platformLabel, platformControl])
+        platformRow.axis = .horizontal
+        platformRow.spacing = 12
+        platformRow.alignment = .center
+        stack.addArrangedSubview(platformRow)
+        stack.setCustomSpacing(12, after: platformRow)
 
         // 4. Big red Liquid Glass parse button.
         let parse = makeGlassButton(title: "解析下载")
@@ -1647,7 +1665,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
         let hasAudioTarget = selectedItems.contains(where: { $0.kind == "video" || !$0.audioURLs.isEmpty })
         audioButton.isEnabled = hasAudioTarget
-        qualityRow.isHidden = !items.contains(where: { $0.platform == "douyin" && $0.kind == "video" && !$0.qualityURLs.isEmpty })
+        qualityRow.isHidden = !items.contains(where: { $0.platform == "douyin" && $0.kind == "video" })
         styleBigButton(audioButton, tint: hasAudioTarget ? accentRed : saveGray, foreground: hasAudioTarget ? .white : saveDisabledText, title: "提取音频", prominent: hasAudioTarget)
     }
 
@@ -1692,6 +1710,16 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 
+    // Manual platform pick (build 16): nil = 自动 (URL auto-detect).
+    var selectedPlatformOverride: SharePlatform? {
+        switch platformControl?.selectedSegmentIndex ?? 0 {
+        case 1: return .xiaohongshu
+        case 2: return .douyin
+        case 3: return .kuaishou
+        default: return nil
+        }
+    }
+
     // Currently picked Douyin quality label ("4K" by default).
     var selectedQuality: String {
         let idx = qualityControl?.selectedSegmentIndex ?? 0
@@ -1732,7 +1760,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             fail("链接里没有找到小红书、抖音或快手的地址，请检查复制的链接。")
             return
         }
-        guard let platform = detectPlatform(from: firstURL) else {
+        guard let platform = selectedPlatformOverride ?? detectPlatform(from: firstURL) else {
             fail("只支持小红书、抖音和快手的分享链接，请检查复制的链接。")
             return
         }
@@ -2467,7 +2495,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
         for (i, u) in videos.enumerated() {
             let clean = u.replacingOccurrences(of: "playwm", with: "play")
-            out.append(MediaItem(id: "dy-scan-video-\(i)", kind: "video", primaryURL: clean, fallbackURL: u, thumbURL: images.first ?? "", duration: 0, platform: "douyin"))
+            out.append(MediaItem(id: "dy-scan-video-\(i)", kind: "video", primaryURL: clean, fallbackURL: u, thumbURL: images.first ?? "", duration: 0, platform: "douyin", videoURLs: [clean, u], qualityURLs: douyinQualityURLMap(playURLs: [clean, u])))
         }
         return out
     }
