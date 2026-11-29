@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 12 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 13 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
