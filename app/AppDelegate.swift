@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 16 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 17 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -205,7 +205,7 @@ func syncWebViewCookies(from webView: WKWebView) {
 func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInterval = 60) -> URLRequest? {
     guard let url = URL(string: urlString) else { return nil }
     var request = URLRequest(url: url)
-    request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+    request.setValue(platform == "douyin" ? kuaishouMobileUA : xhsDesktopUA, forHTTPHeaderField: "User-Agent")
     request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
     request.timeoutInterval = timeout
     return request
@@ -842,6 +842,7 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
     private var finished = false
     private var timeoutWorkItem: DispatchWorkItem?
     private var pollTimer: Timer?
+    var progress: ((Double) -> Void)?
     private var expectedChunks = 0
     private var nextChunk = 0
     private var totalBytes = 0
@@ -968,6 +969,7 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
             self.data.append(bytes)
             wv.evaluateJavaScript("window.__dlChunks[\(i)] = '';")
             self.nextChunk += 1
+            if self.expectedChunks > 0 { self.progress?(Double(self.nextChunk) / Double(self.expectedChunks)) }
             self.readNextChunk()
         }
     }
@@ -1037,6 +1039,7 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
     private var finished = false
     private var timeoutWorkItem: DispatchWorkItem?
     private var dest: URL?
+    var progress: ((Double) -> Void)?
 
     // Load the video URL in a second hidden WKWebView that shares the
     // parse webView's data store (cookies carry over), and turn the
@@ -1113,6 +1116,12 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
     // webView(_:download:didFinish:), which is not a
     // WKDownloadDelegate method at all, so it would never have been
     // called; the real method is downloadDidFinish.)
+    // Download fraction for the save progress % (build 17).
+    func download(_ download: WKDownload, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard !finished, totalBytesExpectedToWrite > 0 else { return }
+        progress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+    }
+
     func downloadDidFinish(_ download: WKDownload) {
         guard !finished else { return }
         guard let dest = dest, isValidMP4(dest) else {
@@ -2725,10 +2734,18 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let item = targets[index]
         setStatus(saveProgressText(index: index, total: targets.count, fraction: 0))
         if item.kind == "video" {
+            var stageText = ""
             downloadVideoFile(item: item, quality: item.platform == "douyin" ? selectedQuality : nil, progress: { [weak self] fraction in
-                self?.setStatus(self?.saveProgressText(index: index, total: targets.count, fraction: fraction) ?? "")
-            }, stage: { [weak self] stageText in
-                self?.setStatus("正在保存 \(index + 1)/\(targets.count)（\(stageText)）")
+                guard let self = self else { return }
+                if stageText.isEmpty {
+                    self.setStatus(self.saveProgressText(index: index, total: targets.count, fraction: fraction))
+                } else {
+                    let pct = Int(((Double(index) + min(max(fraction, 0), 1)) / Double(targets.count)) * 100)
+                    self.setStatus("正在保存 \(index + 1)/\(targets.count)（\(stageText) \(pct)%）")
+                }
+            }, stage: { [weak self] text in
+                stageText = text
+                self?.setStatus("正在保存 \(index + 1)/\(targets.count)（\(text)）")
             }) { [weak self] fileURL, failure in
                 guard let self = self else { return }
                 guard let fileURL = fileURL else {
@@ -2807,18 +2824,19 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // WebView video download (build 6): last resort when URLSession
     // gets an error page from the CDN. The download webView shares the
     // parse webView's data store, so the page's session carries over.
-    func downloadVideoViaWebView(urlString: String, platform: String, completion: @escaping (URL?, String?) -> Void) {
+    func downloadVideoViaWebView(urlString: String, platform: String, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         // Same main-thread rule as the downloader itself: this is
         // reached from a URLSession completion handler (background
         // queue), and touching WKWebView / UIView off the main thread
         // crashed the app on save in build 6.
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.downloadVideoViaWebView(urlString: urlString, platform: platform, completion: completion)
+                self?.downloadVideoViaWebView(urlString: urlString, platform: platform, progress: progress, completion: completion)
             }
             return
         }
         let downloader = WebViewVideoDownloader()
+        downloader.progress = progress
         videoDownloader = downloader
         downloader.download(urlString: urlString, platform: platform, from: webView, in: view) { [weak self] fileURL, failure in
             self?.videoDownloader = nil
@@ -2828,14 +2846,15 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     // WKDownload video download (build 8): final fallback, same
     // main-thread rule as the fetch path (build 7 crash fix).
-    func downloadVideoViaWKDownload(urlString: String, platform: String, completion: @escaping (URL?, String?) -> Void) {
+    func downloadVideoViaWKDownload(urlString: String, platform: String, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { [weak self] in
-                self?.downloadVideoViaWKDownload(urlString: urlString, platform: platform, completion: completion)
+                self?.downloadVideoViaWKDownload(urlString: urlString, platform: platform, progress: progress, completion: completion)
             }
             return
         }
         let downloader = WebViewVideoWKDownloader()
+        downloader.progress = progress
         videoWKDownloader = downloader
         downloader.download(urlString: urlString, platform: platform, from: webView, in: view) { [weak self] fileURL, failure in
             self?.videoWKDownloader = nil
@@ -2868,7 +2887,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         downloadVideoCandidates(candidates, index: 0, platform: item.platform, lastFailure: nil, progress: progress) { [weak self] fileURL, failure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
             guard let self = self else { completion(nil, failure); return }
-            self.tryVideoWebViewThenWKDownload(item: item, sessionFailure: failure, stage: stage, completion: completion)
+            self.tryVideoWebViewThenWKDownload(item: item, sessionFailure: failure, stage: stage, progress: progress, completion: completion)
         }
     }
 
@@ -2890,26 +2909,26 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     // URLSession exhausted every candidate: WebView fetch (primary,
     // then fallback), then WKDownload (primary) as the last resort.
-    private func tryVideoWebViewThenWKDownload(item: MediaItem, sessionFailure: String?, stage: ((String) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
+    private func tryVideoWebViewThenWKDownload(item: MediaItem, sessionFailure: String?, stage: ((String) -> Void)? = nil, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         stage?("浏览器内下载中")
-        downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform) { [weak self] fileURL, webFailure in
+        downloadVideoViaWebView(urlString: item.primaryURL, platform: item.platform, progress: progress) { [weak self] fileURL, webFailure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
             guard let self = self else { completion(nil, webFailure ?? sessionFailure); return }
             if let fb = item.fallbackURL, !fb.isEmpty, fb != item.primaryURL {
-                self.downloadVideoViaWebView(urlString: fb, platform: item.platform) { [weak self] fileURL, webFallbackFailure in
+                self.downloadVideoViaWebView(urlString: fb, platform: item.platform, progress: progress) { [weak self] fileURL, webFallbackFailure in
                     if let fileURL = fileURL { completion(fileURL, nil); return }
                     guard let self = self else { completion(nil, webFallbackFailure ?? webFailure ?? sessionFailure); return }
-                    self.tryVideoWKDownload(item: item, priorFailure: webFallbackFailure ?? webFailure ?? sessionFailure, stage: stage, completion: completion)
+                    self.tryVideoWKDownload(item: item, priorFailure: webFallbackFailure ?? webFailure ?? sessionFailure, stage: stage, progress: progress, completion: completion)
                 }
             } else {
-                self.tryVideoWKDownload(item: item, priorFailure: webFailure ?? sessionFailure, stage: stage, completion: completion)
+                self.tryVideoWKDownload(item: item, priorFailure: webFailure ?? sessionFailure, stage: stage, progress: progress, completion: completion)
             }
         }
     }
 
-    private func tryVideoWKDownload(item: MediaItem, priorFailure: String?, stage: ((String) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
+    private func tryVideoWKDownload(item: MediaItem, priorFailure: String?, stage: ((String) -> Void)? = nil, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         stage?("浏览器下载中")
-        downloadVideoViaWKDownload(urlString: item.primaryURL, platform: item.platform) { fileURL, wkFailure in
+        downloadVideoViaWKDownload(urlString: item.primaryURL, platform: item.platform, progress: progress) { fileURL, wkFailure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
             completion(nil, wkFailure ?? priorFailure ?? "视频下载失败")
         }
