@@ -1494,7 +1494,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let qualityLabel = UILabel()
         qualityLabel.text = "清晰度"
         qualityLabel.font = .systemFont(ofSize: 17)
-        qualityLabel.textColor = primaryText
+        qualityLabel.textColor = .label
         qualityControl = UISegmentedControl(items: douyinQualityLabels)
         qualityControl.selectedSegmentIndex = 0
         qualityControl.translatesAutoresizingMaskIntoConstraints = false
