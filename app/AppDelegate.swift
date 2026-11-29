@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 17 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 18 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -179,6 +179,19 @@ let mediaSession: URLSession = {
     config.httpCookieStorage = .shared
     config.httpShouldSetCookies = true
     return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+}()
+
+// Plain session for Douyin video downloads (build 18): no cookies,
+// no header-preserving redirect delegate — redirects are followed
+// naturally, like DKTool's plain NSURLSession downloader. The
+// cookie-carrying mediaSession path kept receiving non-MP4 error
+// pages from Douyin's CDN.
+let douyinSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.httpShouldAcceptCookies = .never
+    return URLSession(configuration: config)
 }()
 
 // Copy the hidden WKWebView's cookies into HTTPCookieStorage.shared,
@@ -2941,7 +2954,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
         let host = request.url?.host ?? "未知"
         var progressObservation: NSKeyValueObservation?
-        let task = mediaSession.downloadTask(with: request) { location, response, _ in
+        let session = platform == "douyin" ? douyinSession : mediaSession
+        let task = session.downloadTask(with: request) { location, response, _ in
             progressObservation?.invalidate()
             guard let http = response as? HTTPURLResponse else {
                 completion(nil, "视频下载失败（网络错误，\(host)）")
