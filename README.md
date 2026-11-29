@@ -2,7 +2,7 @@
 
 在小红书或抖音里复制一条笔记 / 视频的分享链接，粘贴到这个 App 里，解析出原图和视频，勾选后批量保存到相册。
 
-- 应用名：Universal download，版本 1.0.0（build 10）
+- 应用名：Universal download，版本 1.0.0（build 11）
 - 包名：com.andytransport.xhsdownloader
 - 仓库：Andy-transport/XHS-Downloader
 
@@ -49,3 +49,4 @@ GitHub Actions（macOS）跑 `bash build.sh`：用 `swiftc` 编译 Swift（不�
 - build 8：第七版不闪退了，但还是「成功 0 个，失败 1 个」，失败原因写着「浏览器内下载也失败：文件不是视频，仅 40.2 KB」——浏览器里用 `fetch` 拿回来的和下载器拿回来的是同一个 40.2 KB 非视频文件，说明问题不在怎么下载，而在视频地址本身：解析时只留了播放地址列表里的第一条，列表里其他 CDN 地址和 `download_addr`（抖音自己保存用的地址）全被丢掉了。这一版把整条地址列表都留下来按顺序挨个试（先试所有地址的去水印版，再试所有原始地址，最后试 `download_addr`），走完所有候选地址还不行，再依次走浏览器内 `fetch` 和浏览器自己的下载器（WKDownload，真正换了一条下载通道）；另外下载到的非视频文件现在会在失败原因里附上文件开头的 ~80 个字符，能看清那 40.2 KB 到底是网页、JSON 还是别的东西。如果所有候选地址拿回来的都是同一个 40.2 KB，说明解析到的这批地址本身已经失效，下一步就得从笔记页面里重新取一套新的地址。第一次打包没过：iOS 26 的 WKDownloadDelegate 要求 `decideDestinationUsing` 的回调是 `@MainActor @Sendable` 类型，旧写法通不过；而且 `downloadDidFinish` / `download(_:didFailWithError:resumeData:)` 才是真正的方法名，之前写的 `webView(_:download:didFinish:)` 根本不会被调用；另外 `MediaItem` 也改成显式初始化，不再依赖自动生成的初始化器。第二次打包又没过：同时写了 `decideDestinationUsing` 的回调版和异步版，两个方法在 Objective-C 里是同一个名字、互相冲突，只能留回调版那一个，异步版是编译器自动给的另一种写法、不用自己写。修完再打。
 - build 9：相册权限从「仅添加」改成「完整访问照片」。保存时系统会弹出完整的照片访问授权（允许访问所有照片 / 选择照片 / 不允许），选「所有照片」或「选择照片」都能保存。`Info.plist` 里本来就有 `NSPhotoLibraryUsageDescription`，这次只改了代码里请求权限的方式（`.addOnly` → `.readWrite`），没权限时的提示文案也跟着改了。
 - build 10：两处一起改。一是两个大按钮（解析下载、保存选中到相册）改成原生 Apple UI 系统按钮：去掉原来垫在玻璃后面的彩色层，改用系统自带的玻璃按钮样式——解析下载用「填充玻璃」（红色、白色字），保存按钮没选中时用「透明玻璃」，选中后变红色填充玻璃，圆角改成系统胶囊形；编译用 SDK 27.2（打包脚本本来就会优先选 27.2 的 Xcode）。二是适配 iPad：`Info.plist` 加了设备族（iPhone + iPad，不再是 iPhone 放大模式），内容宽度上限 700 居中（iPad 上卡片和按钮不会拉满整屏），图片网格列数按宽度自动算（iPhone 3 列，iPad 更多列，格子保持约 128 大小），旋转和分屏都会自动重排。
+- build 11：iPad 上改成全屏打开。第 10 版在 iPad 上打开是个竖屏小窗（iPadOS 的窗口模式），`Info.plist` 加了 `UIRequiresFullScreen`，App 在 iPad 上直接全屏、不再是小窗（代价是不支持分屏/侧滑多任务）。另外把「保存到相册失败（系统拒绝）」的诊断带上了：保存失败时提示里会附上系统给的具体报错原文，能看清是文件损坏、编码不支持还是存储问题。

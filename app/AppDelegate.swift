@@ -2144,11 +2144,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                     self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1, firstFailure: firstFailure ?? reason)
                     return
                 }
-                self.saveVideoFile(fileURL) { ok in
+                self.saveVideoFile(fileURL) { ok, detail in
                     try? FileManager.default.removeItem(at: fileURL)
                     var nextFailure = firstFailure
                     if !ok {
-                        let reason = "保存到相册失败（系统拒绝）。"
+                        let reason = "保存到相册失败（系统拒绝\(detail.map { "：\($0)" } ?? "")）。"
                         self.setStatus(reason)
                         if nextFailure == nil { nextFailure = reason }
                     }
@@ -2164,10 +2164,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                     self.saveSequential(targets, index: index + 1, success: success, failed: failed + 1, firstFailure: firstFailure ?? reason)
                     return
                 }
-                self.saveImageData(data) { ok in
+                self.saveImageData(data) { ok, detail in
                     var nextFailure = firstFailure
                     if !ok {
-                        let reason = "保存到相册失败（系统拒绝）。"
+                        let reason = "保存到相册失败（系统拒绝\(detail.map { "：\($0)" } ?? "")）。"
                         self.setStatus(reason)
                         if nextFailure == nil { nextFailure = reason }
                     }
@@ -2349,16 +2349,24 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     // HEIC originals are handled by UIImage itself; no manual re-encode.
-    func saveImageData(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard let image = UIImage(data: data) else { completion(false); return }
+    // The completion carries the system's own error text on failure
+    // (build 11 diagnostic): Photos refuses imports for several
+    // different reasons (corrupt/truncated file, unsupported codec,
+    // storage), and the bare "系统拒绝" hid which one it was.
+    func saveImageData(_ data: Data, completion: @escaping (Bool, String?) -> Void) {
+        guard let image = UIImage(data: data) else { completion(false, "图片数据无法解码"); return }
         PHPhotoLibrary.shared().performChanges({
             PHAssetChangeRequest.creationRequestForAsset(from: image)
-        }, completionHandler: { ok, _ in completion(ok) })
+        }, completionHandler: { ok, error in
+            completion(ok, ok ? nil : (error?.localizedDescription ?? "系统未给出原因"))
+        })
     }
 
-    func saveVideoFile(_ fileURL: URL, completion: @escaping (Bool) -> Void) {
+    func saveVideoFile(_ fileURL: URL, completion: @escaping (Bool, String?) -> Void) {
         PHPhotoLibrary.shared().performChanges({
             PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-        }, completionHandler: { ok, _ in completion(ok) })
+        }, completionHandler: { ok, error in
+            completion(ok, ok ? nil : (error?.localizedDescription ?? "系统未给出原因"))
+        })
     }
 }
