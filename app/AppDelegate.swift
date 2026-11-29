@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 21 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 22 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -309,7 +309,9 @@ func extractDouyinID(from urlString: String) -> String? {
 }
 
 func buildDouyinPageURL(videoID: String) -> String {
-    return "https://www.douyin.com/video/\(videoID)"
+    // Mobile share page, like DKTool (build 22): the desktop
+    // page's play URLs kept failing our downloads.
+    return "https://m.douyin.com/share/note/\(videoID)"
 }
 
 
@@ -1860,7 +1862,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             return
         }
         var request = URLRequest(url: url)
-        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
         request.setValue(douyinReferer, forHTTPHeaderField: "Referer")
         request.timeoutInterval = 20
         URLSession.shared.dataTask(with: request) { _, response, _ in
@@ -1935,7 +1937,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // MARK: - Primary parse (Douyin): hidden WKWebView
 
     func parseDouyinWithWebView(pageURL: String) {
-        webView.customUserAgent = xhsDesktopUA
+        webView.customUserAgent = kuaishouMobileUA
         guard let url = URL(string: pageURL) else {
             fail("链接里没有找到抖音视频地址，请检查复制的链接。")
             return
@@ -2413,7 +2415,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         if let wv = self.webView { syncWebViewCookies(from: wv) }
         setStatus("正在直接读取抖音页面…")
         var request = URLRequest(url: url)
-        request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
         request.setValue(douyinReferer, forHTTPHeaderField: "Referer")
         request.timeoutInterval = 25
         URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
