@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 13 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 14 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -107,10 +107,14 @@ struct MediaItem {
     // audio button then extracts audio from the video instead.
     let audioURLs: [String]
     let audioTitle: String
+    // Douyin quality options (build 14): label ("4K"/"1080p"/"720p"/
+    // "360p") -> aweme play URL for that ratio. Empty for other
+    // platforms; the quality picker only shows when this is filled.
+    let qualityURLs: [String: String]
     // Explicit init (build 8 fix): the build-8 run failed with
     // "extra argument 'videoURLs' in call" at both call sites that
     // pass it, so the memberwise init is not relied on anymore.
-    init(id: String, kind: String, primaryURL: String, fallbackURL: String?, thumbURL: String, duration: Double, platform: String, videoURLs: [String] = [], audioURLs: [String] = [], audioTitle: String = "") {
+    init(id: String, kind: String, primaryURL: String, fallbackURL: String?, thumbURL: String, duration: Double, platform: String, videoURLs: [String] = [], audioURLs: [String] = [], audioTitle: String = "", qualityURLs: [String: String] = [:]) {
         self.id = id
         self.kind = kind
         self.primaryURL = primaryURL
@@ -121,6 +125,7 @@ struct MediaItem {
         self.videoURLs = videoURLs
         self.audioURLs = audioURLs
         self.audioTitle = audioTitle
+        self.qualityURLs = qualityURLs
     }
 }
 
@@ -294,6 +299,32 @@ func buildDouyinPageURL(videoID: String) -> String {
     return "https://www.douyin.com/video/\(videoID)"
 }
 
+
+// Douyin quality options by label (build 14): the picker shows
+// 4K / 1080p / 720p / 360p (user's list); each label maps to the
+// aweme play URL with that ratio. The selected label's URL is
+// tried first at save time (DKTool's route); every other candidate
+// stays as fallback, so a dead ratio URL never blocks the save.
+let douyinQualityLabels = ["4K", "1080p", "720p", "360p"]
+
+func douyinQualityURLMap(playURLs: [String]) -> [String: String] {
+    var vid = ""
+    for url in playURLs {
+        if let range = url.range(of: "video_id=") {
+            let rest = url[range.upperBound...]
+            let id = rest.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+            if id.count >= 20 { vid = String(id); break }
+        }
+    }
+    guard !vid.isEmpty else { return [:] }
+    let ratios = ["4K": "4k", "1080p": "1080p", "720p": "720p", "360p": "360p"]
+    var out: [String: String] = [:]
+    for (label, ratio) in ratios {
+        out[label] = "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(vid)&ratio=\(ratio)&line=0"
+    }
+    return out
+}
+
 // Kuaishou photo id (build 12, DKTool reimplementation): from
 // ?photoId=<id> or /fw/photo/<id> or /fw/long-video/<id>.
 // DKTool's patterns: [?&]photoId=([A-Za-z0-9_\-]{6,}) and
@@ -331,7 +362,7 @@ func douyinQualityCandidates(playURLs: [String]) -> [String] {
         }
     }
     guard !vid.isEmpty else { return [] }
-    return ["1080p", "720p", "540p", "360p"].map { "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(vid)&ratio=\($0)&line=0" }
+    return ["4k", "1080p", "720p", "360p"].map { "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(vid)&ratio=\($0)&line=0" }
 }
 
 // Douyin video URLs: primary = first play_addr URL with "playwm"
@@ -601,7 +632,7 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
             let audioURLs = dict["audioUrls"] as? [String] ?? []
             let audioTitle = dict["audioTitle"] as? String ?? ""
-            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates, audioURLs: audioURLs, audioTitle: audioTitle))
+            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates, audioURLs: audioURLs, audioTitle: audioTitle, qualityURLs: douyinQualityURLMap(playURLs: playURLs)))
         }
     }
     if out.isEmpty { return nil }
@@ -1161,6 +1192,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var parseButton: UIButton!
     var saveButton: UIButton!
     var audioButton: UIButton!
+    var qualityControl: UISegmentedControl!
+    var qualityRow: UIStackView!
     var selectAllButton: UIButton!
     var openNoteButton: UIButton!
     var collectionView: UICollectionView!
@@ -1310,6 +1343,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
         linkTextView = UITextView()
         linkTextView.delegate = self
+        // Paste-only input (build 14, user request): the box cannot
+        // be typed into or edited; links come in via the 粘贴 button
+        // (programmatic text set still works) and leave via 清空.
+        linkTextView.isEditable = false
         linkTextView.font = .systemFont(ofSize: 19)
         linkTextView.backgroundColor = .clear
         linkTextView.textContainerInset = UIEdgeInsets(top: 18, left: 16, bottom: 8, right: 16)
@@ -1449,6 +1486,25 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         styleBigButton(saveButton, tint: saveGray, foreground: saveDisabledText, title: "保存选中到相册 (0)", prominent: false)
         stack.addArrangedSubview(save.container)
         stack.setCustomSpacing(12, after: save.container)
+
+        // 10a. Douyin quality picker (build 14): 4K / 1080p / 720p /
+        // 360p, shown only when the parsed result has a Douyin video
+        // with quality URLs. Native segmented control; the selected
+        // quality's aweme URL is tried first when saving.
+        let qualityLabel = UILabel()
+        qualityLabel.text = "清晰度"
+        qualityLabel.font = .systemFont(ofSize: 17)
+        qualityLabel.textColor = primaryText
+        qualityControl = UISegmentedControl(items: douyinQualityLabels)
+        qualityControl.selectedSegmentIndex = 0
+        qualityControl.translatesAutoresizingMaskIntoConstraints = false
+        qualityRow = UIStackView(arrangedSubviews: [qualityLabel, qualityControl])
+        qualityRow.axis = .horizontal
+        qualityRow.spacing = 12
+        qualityRow.alignment = .center
+        qualityRow.isHidden = true
+        stack.addArrangedSubview(qualityRow)
+        stack.setCustomSpacing(12, after: qualityRow)
 
         // 10b. Audio extraction button (build 12, DKTool feature):
         // downloads the selected video's audio — the platform's
@@ -1590,6 +1646,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
         let hasAudioTarget = selectedItems.contains(where: { $0.kind == "video" || !$0.audioURLs.isEmpty })
         audioButton.isEnabled = hasAudioTarget
+        qualityRow.isHidden = !items.contains(where: { $0.platform == "douyin" && $0.kind == "video" && !$0.qualityURLs.isEmpty })
         styleBigButton(audioButton, tint: hasAudioTarget ? accentRed : saveGray, foreground: hasAudioTarget ? .white : saveDisabledText, title: "提取音频", prominent: hasAudioTarget)
     }
 
@@ -1632,6 +1689,19 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     @objc func didTapOpenNote() {
         guard let note = currentNote, let url = URL(string: note.pageURL) else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    // Currently picked Douyin quality label ("4K" by default).
+    var selectedQuality: String {
+        let idx = qualityControl?.selectedSegmentIndex ?? 0
+        return (idx >= 0 && idx < douyinQualityLabels.count) ? douyinQualityLabels[idx] : "4K"
+    }
+
+    // Save progress text (build 14): overall percent across the
+    // batch, with the current file's download fraction folded in.
+    func saveProgressText(index: Int, total: Int, fraction: Double) -> String {
+        let pct = total > 0 ? Int(((Double(index) + min(max(fraction, 0), 1)) / Double(total)) * 100) : 0
+        return "正在保存 \(index + 1)/\(total)（\(pct)%）"
     }
 
     func setStatus(_ text: String) {
@@ -2531,7 +2601,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // No direct audio URL: download the video, then export its audio
     // track as .m4a with AVFoundation (native, no LAME needed).
     func extractAudioFromVideo(item: MediaItem) {
-        downloadVideoFile(item: item) { [weak self] fileURL, failure in
+        downloadVideoFile(item: item, quality: item.platform == "douyin" ? selectedQuality : nil) { [weak self] fileURL, failure in
             guard let self = self else { return }
             guard let fileURL = fileURL else {
                 DispatchQueue.main.async { self.setStatus(failure ?? "视频下载失败，没法提取音频。") }
@@ -2624,9 +2694,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             return
         }
         let item = targets[index]
-        setStatus("正在保存 \(index + 1)/\(targets.count)")
+        setStatus(saveProgressText(index: index, total: targets.count, fraction: 0))
         if item.kind == "video" {
-            downloadVideoFile(item: item) { [weak self] fileURL, failure in
+            downloadVideoFile(item: item, quality: item.platform == "douyin" ? selectedQuality : nil, progress: { [weak self] fraction in
+                self?.setStatus(self?.saveProgressText(index: index, total: targets.count, fraction: fraction) ?? "")
+            }) { [weak self] fileURL, failure in
                 guard let self = self else { return }
                 guard let fileURL = fileURL else {
                     let reason = failure ?? "视频下载失败，链接可能已过期或被拦截，请重新复制链接再试。"
@@ -2746,13 +2818,22 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     //    fallback URL, 3. WKDownload with the primary URL. The
     //    completion carries the last failure's reason when every
     //    attempt fails.
-    func downloadVideoFile(item: MediaItem, completion: @escaping (URL?, String?) -> Void) {
+    func downloadVideoFile(item: MediaItem, quality: String? = nil, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         var candidates = item.videoURLs
         if candidates.isEmpty {
             candidates = [item.primaryURL]
             if let f = item.fallbackURL, !f.isEmpty, f != item.primaryURL { candidates.append(f) }
         }
-        downloadVideoCandidates(candidates, index: 0, platform: item.platform, lastFailure: nil) { [weak self] fileURL, failure in
+        // Selected quality first (build 14): DKTool's aweme play URL
+        // for the picked ratio goes to the front; the page-state
+        // candidates and other ratios stay behind it as fallback.
+        // Before this, every page candidate (300s timeout each) was
+        // tried first and Douyin saves appeared stuck with no
+        // reaction.
+        if let quality = quality, let qualityURL = item.qualityURLs[quality], !qualityURL.isEmpty {
+            candidates = [qualityURL] + candidates.filter { $0 != qualityURL }
+        }
+        downloadVideoCandidates(candidates, index: 0, platform: item.platform, lastFailure: nil, progress: progress) { [weak self] fileURL, failure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
             guard let self = self else { completion(nil, failure); return }
             self.tryVideoWebViewThenWKDownload(item: item, sessionFailure: failure, completion: completion)
@@ -2762,15 +2843,15 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // Try the URLSession candidates one by one, in order, until one
     // downloads a real MP4. The last failure is carried forward so
     // the final alert can say what the last attempt hit.
-    private func downloadVideoCandidates(_ urls: [String], index: Int, platform: String, lastFailure: String?, completion: @escaping (URL?, String?) -> Void) {
+    private func downloadVideoCandidates(_ urls: [String], index: Int, platform: String, lastFailure: String?, progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
         guard index < urls.count else {
             completion(nil, lastFailure ?? "视频下载失败")
             return
         }
-        downloadVideoURL(urls[index], platform: platform) { [weak self] fileURL, failure in
+        downloadVideoURL(urls[index], platform: platform, progress: progress) { [weak self] fileURL, failure in
             if let fileURL = fileURL { completion(fileURL, nil); return }
             guard let self = self else { completion(nil, failure); return }
-            self.downloadVideoCandidates(urls, index: index + 1, platform: platform, lastFailure: failure ?? lastFailure, completion: completion)
+            self.downloadVideoCandidates(urls, index: index + 1, platform: platform, lastFailure: failure ?? lastFailure, progress: progress, completion: completion)
         }
     }
 
@@ -2799,13 +2880,15 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
     }
 
-    func downloadVideoURL(_ urlString: String, platform: String = "xhs", completion: @escaping (URL?, String?) -> Void) {
-        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 300) else {
+    func downloadVideoURL(_ urlString: String, platform: String = "xhs", progress: ((Double) -> Void)? = nil, completion: @escaping (URL?, String?) -> Void) {
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 120) else {
             completion(nil, "视频下载失败（链接无效）")
             return
         }
         let host = request.url?.host ?? "未知"
-        mediaSession.downloadTask(with: request) { location, response, _ in
+        var progressObservation: NSKeyValueObservation?
+        let task = mediaSession.downloadTask(with: request) { location, response, _ in
+            progressObservation?.invalidate()
             guard let http = response as? HTTPURLResponse else {
                 completion(nil, "视频下载失败（网络错误，\(host)）")
                 return
@@ -2835,7 +2918,12 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 return
             }
             completion(dest, nil)
-        }.resume()
+        }
+        // Report download fraction for the save progress % (build 14).
+        progressObservation = task.progress.observe(\.fractionCompleted, options: [.new]) { prog, _ in
+            DispatchQueue.main.async { progress?(prog.fractionCompleted) }
+        }
+        task.resume()
     }
 
     // HEIC originals are handled by UIImage itself; no manual re-encode.
