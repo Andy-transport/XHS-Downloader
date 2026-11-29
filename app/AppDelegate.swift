@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 20 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 21 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -1218,6 +1218,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     var linkTextView: UITextView!
     var statusLabel: UILabel!
+    var saveProgressView: UIProgressView!
     var infoLabel: UILabel!
     var parseButton: UIButton!
     var saveButton: UIButton!
@@ -1459,6 +1460,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
         stack.addArrangedSubview(statusLabel)
+        // Download progress bar (build 21), shown while saving.
+        saveProgressView = UIProgressView(progressViewStyle: .default)
+        saveProgressView.progress = 0
+        saveProgressView.isHidden = true
+        stack.addArrangedSubview(saveProgressView)
         stack.setCustomSpacing(20, after: statusLabel)
 
         // 6. Note info + open-original-note (only after a successful parse).
@@ -1764,6 +1770,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func setStatus(_ text: String) {
         DispatchQueue.main.async { self.statusLabel.text = text }
+    }
+
+    func setSaveProgress(_ fraction: Float, visible: Bool) {
+        DispatchQueue.main.async {
+            self.saveProgressView.isHidden = !visible
+            if visible { self.saveProgressView.setProgress(fraction, animated: true) }
+        }
     }
 
     func showAlert(title: String, message: String) {
@@ -2747,11 +2760,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         if index >= targets.count {
             var message = "成功 \(success) 个，失败 \(failed) 个。"
             if let reason = firstFailure { message += "\n失败原因：\(reason)" }
+            setSaveProgress(0, visible: false)
             setStatus(message)
             showAlert(title: "保存完成", message: message)
             return
         }
         let item = targets[index]
+        setSaveProgress(Float(Double(index) / Double(targets.count)), visible: true)
         setStatus(saveProgressText(index: index, total: targets.count, fraction: 0))
         if item.kind == "video" {
             var stageText = ""
@@ -2759,6 +2774,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 guard let self = self else { return }
                 if fraction < 0 {
                     self.setStatus("正在保存 \(index + 1)/\(targets.count)（\(stageText) \(String(format: "%.1f", -fraction)) MB）")
+                } else {
+                    self.setSaveProgress(Float((Double(index) + min(max(fraction, 0), 1)) / Double(targets.count)), visible: true)
+                }
+                if fraction < 0 {
+                    // MB text already set above; bar cannot show a %.
                 } else if stageText.isEmpty {
                     self.setStatus(self.saveProgressText(index: index, total: targets.count, fraction: fraction))
                 } else {
@@ -2998,7 +3018,13 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }
         // Report download fraction for the save progress % (build 14).
         progressObservation = task.progress.observe(\.fractionCompleted, options: [.new]) { prog, _ in
-            DispatchQueue.main.async { progress?(prog.fractionCompleted) }
+            DispatchQueue.main.async {
+                if prog.totalUnitCount > 0 {
+                    progress?(prog.fractionCompleted)
+                } else if prog.completedUnitCount > 0 {
+                    progress?(-Double(prog.completedUnitCount) / 1048576.0)
+                }
+            }
         }
         task.resume()
     }
