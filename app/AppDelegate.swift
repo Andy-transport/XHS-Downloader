@@ -1027,8 +1027,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var placeholderLabel: UILabel!
     var emptyStateView: UIView!
     var infoRow: UIStackView!
-    var parseBackingView: UIView!
-    var saveBackingView: UIView!
+
     var collectionHeightConstraint: NSLayoutConstraint!
     var scrollView: UIScrollView!
     var lastGridWidth: CGFloat = 0
@@ -1062,42 +1061,35 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         return b
     }
 
-    // Big button shell: a tinted rounded backing view with the real button
-    // on top. On iOS 26+ the button is true Apple Liquid Glass
-    // (UIButton.Configuration.glass()); the backing color shows through the
-    // glass and tints it. Below iOS 26 the backing is hidden and the button
-    // is a plain solid button of the same frame and tint.
-    func makeGlassButton(title: String) -> (container: UIView, button: UIButton, backing: UIView) {
+    // Big button shell: just the system button itself, no custom backing
+    // layer (build 10, user asked for native Apple UI buttons). On iOS 26+
+    // the button is a true system Liquid Glass button: prominent glass
+    // (filled, tinted via baseBackgroundColor) for the primary action,
+    // clear glass for the secondary one. Below iOS 26 it falls back to a
+    // plain solid button of the same frame and tint.
+    func makeGlassButton(title: String) -> (container: UIView, button: UIButton) {
         let container = UIView()
         container.translatesAutoresizingMaskIntoConstraints = false
-        let backing = UIView()
-        backing.layer.cornerRadius = 20
-        backing.clipsToBounds = true
-        backing.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(backing)
         let button = UIButton(type: .system)
         button.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(button)
         NSLayoutConstraint.activate([
-            backing.topAnchor.constraint(equalTo: container.topAnchor),
-            backing.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            backing.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            backing.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             button.topAnchor.constraint(equalTo: container.topAnchor),
             button.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             button.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             button.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             container.heightAnchor.constraint(equalToConstant: 64),
         ])
-        return (container, button, backing)
+        return (container, button)
     }
 
-    func applyGlass(_ button: UIButton, title: String, foreground: UIColor) {
+    func applyGlass(_ button: UIButton, title: String, foreground: UIColor, background: UIColor, prominent: Bool) {
         if #available(iOS 26.0, *) {
-            var config = UIButton.Configuration.glass()
+            var config = prominent ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
             config.title = title
             config.baseForegroundColor = foreground
-            config.cornerStyle = .large
+            config.baseBackgroundColor = background
+            config.cornerStyle = .capsule
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
                 var attrs = incoming
                 attrs.font = .boldSystemFont(ofSize: 20)
@@ -1110,24 +1102,16 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             button.setTitle(title, for: .normal)
             button.titleLabel?.font = .boldSystemFont(ofSize: 20)
             button.setTitleColor(foreground, for: .normal)
+            button.backgroundColor = background
             button.layer.cornerRadius = 20
             button.clipsToBounds = true
         }
     }
 
-    // Sets a big button's tint + text color. Glass path: tint lives on the
-    // backing view behind the glass. Pre-26 fallback: tint is the button's
-    // own background and the backing is hidden.
-    func styleBigButton(_ button: UIButton, backing: UIView, tint: UIColor, foreground: UIColor, title: String) {
-        backing.backgroundColor = tint
-        if #available(iOS 26.0, *) {
-            backing.isHidden = false
-            applyGlass(button, title: title, foreground: foreground)
-        } else {
-            backing.isHidden = true
-            button.backgroundColor = tint
-            applyGlass(button, title: title, foreground: foreground)
-        }
+    // Sets a big button's style: native glass on iOS 26+ (prominent =
+    // filled tinted glass, otherwise clear glass), solid fallback below.
+    func styleBigButton(_ button: UIButton, tint: UIColor, foreground: UIColor, title: String, prominent: Bool) {
+        applyGlass(button, title: title, foreground: foreground, background: tint, prominent: prominent)
     }
 
     func setupUI() {
@@ -1225,9 +1209,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         // 4. Big red Liquid Glass parse button.
         let parse = makeGlassButton(title: "解析下载")
         parseButton = parse.button
-        parseBackingView = parse.backing
         parseButton.addTarget(self, action: #selector(didTapParse), for: .touchUpInside)
-        styleBigButton(parseButton, backing: parseBackingView, tint: accentRed, foreground: .white, title: "解析下载")
+        styleBigButton(parseButton, tint: accentRed, foreground: .white, title: "解析下载", prominent: true)
         stack.addArrangedSubview(parse.container)
         stack.setCustomSpacing(10, after: parse.container)
 
@@ -1309,9 +1292,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         // 10. Big save button (gray glass at 0 selected, red glass once selected).
         let save = makeGlassButton(title: "保存选中到相册 (0)")
         saveButton = save.button
-        saveBackingView = save.backing
         saveButton.addTarget(self, action: #selector(didTapSave), for: .touchUpInside)
-        styleBigButton(saveButton, backing: saveBackingView, tint: saveGray, foreground: saveDisabledText, title: "保存选中到相册 (0)")
+        styleBigButton(saveButton, tint: saveGray, foreground: saveDisabledText, title: "保存选中到相册 (0)", prominent: false)
         stack.addArrangedSubview(save.container)
         stack.setCustomSpacing(12, after: save.container)
 
@@ -1324,16 +1306,23 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         footerLabel.numberOfLines = 0
         stack.addArrangedSubview(footerLabel)
 
+        // Content column: full width minus 24pt margins on iPhone, capped
+        // at 700pt and centered on iPad (build 10 iPad adaptation) so the
+        // cards and buttons don't stretch across a tablet screen.
+        let stackWidth = stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -48)
+        stackWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -24),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -24),
             stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -16),
-            stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -48),
+            stack.centerXAnchor.constraint(equalTo: scrollView.contentLayoutGuide.centerXAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: 700),
+            stackWidth,
         ])
 
         updatePlaceholder()
@@ -1355,14 +1344,21 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         updateCollectionHeight()
     }
 
+    // Grid columns follow the available width (build 10 iPad adaptation):
+    // 3 on iPhone, more on wider screens, keeping cells around 128pt.
+    func gridColumns(for width: CGFloat) -> Int {
+        return max(3, Int((width + 8) / 128))
+    }
+
     func updateCollectionHeight() {
         guard !items.isEmpty else {
             collectionHeightConstraint.constant = 0
             return
         }
-        let width = view.bounds.width - 48
-        let cell = (width - 16) / 3
-        let rows = ceil(CGFloat(items.count) / 3.0)
+        let width = min(view.bounds.width - 48, 700)
+        let columns = gridColumns(for: width)
+        let cell = (width - CGFloat(columns - 1) * 8) / CGFloat(columns)
+        let rows = ceil(CGFloat(items.count) / CGFloat(columns))
         collectionHeightConstraint.constant = rows * cell + (rows - 1) * 8
     }
 
@@ -1402,7 +1398,8 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     }
 
     func collectionView(_ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath) -> CGSize {
-        let width = (collectionView.bounds.width - 16) / 3
+        let columns = gridColumns(for: collectionView.bounds.width)
+        let width = (collectionView.bounds.width - CGFloat(columns - 1) * 8) / CGFloat(columns)
         return CGSize(width: width, height: width)
     }
 
@@ -1417,9 +1414,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         let n = selectedIDs.count
         let title = "保存选中到相册 (\(n))"
         if n == 0 {
-            styleBigButton(saveButton, backing: saveBackingView, tint: saveGray, foreground: saveDisabledText, title: title)
+            styleBigButton(saveButton, tint: saveGray, foreground: saveDisabledText, title: title, prominent: false)
         } else {
-            styleBigButton(saveButton, backing: saveBackingView, tint: accentRed, foreground: .white, title: title)
+            styleBigButton(saveButton, tint: accentRed, foreground: .white, title: title, prominent: true)
         }
     }
 
