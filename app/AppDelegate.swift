@@ -3,7 +3,7 @@ import WebKit
 import Photos
 import AVFoundation
 
-// Professional Tool 1.0.0 build 19 — Swift + UIKit + WebKit + Photos
+// Professional Tool 1.0.0 build 20 — Swift + UIKit + WebKit + Photos
 // + AVFoundation. Merged build: the original Xiaohongshu + Douyin
 // downloader (build 11) plus DKTool's features reimplemented in
 // Swift (Kuaishou parsing, audio extraction, Douyin quality
@@ -1444,11 +1444,11 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         stack.addArrangedSubview(platformRow)
         stack.setCustomSpacing(12, after: platformRow)
 
-        // 4. Big Liquid Glass parse button (system blue, build 19).
+        // 4. Big Liquid Glass parse button (untinted glass, build 20).
         let parse = makeGlassButton(title: "解析下载")
         parseButton = parse.button
         parseButton.addTarget(self, action: #selector(didTapParse), for: .touchUpInside)
-        styleBigButton(parseButton, tint: .systemBlue, foreground: .white, title: "解析下载", prominent: true)
+        styleBigButton(parseButton, tint: .clear, foreground: .label, title: "解析下载", prominent: false)
         stack.addArrangedSubview(parse.container)
         stack.setCustomSpacing(10, after: parse.container)
 
