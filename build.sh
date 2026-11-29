@@ -31,13 +31,18 @@ echo "== 1. compile Swift app =="
 rm -rf build
 mkdir -p build/Payload/XHSDownloader.app
 xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -O -parse-as-library \
-  -framework UIKit -framework WebKit -framework Photos \
+  -framework UIKit -framework WebKit -framework Photos -framework AVFoundation \
   -o build/Payload/XHSDownloader.app/XHSDownloader app/AppDelegate.swift
 
 echo "== 2. bundle resources =="
 cp app/Info.plist build/Payload/XHSDownloader.app/Info.plist
 xcrun ibtool --compile build/Payload/XHSDownloader.app/LaunchScreen.storyboardc --sdk iphoneos app/LaunchScreen.storyboard
 python3 app/decode_icons.py build/Payload/XHSDownloader.app
+# Splash images (build 12): user-supplied light/dark Professional Tool
+# splash, stored as base64 text so the connector snapshot push (UTF-8
+# only) can carry them; decoded into the bundle here.
+python3 -c "import base64; open('build/Payload/XHSDownloader.app/SplashLight.jpg','wb').write(base64.b64decode(open('app/splash-light.b64').read()))"
+python3 -c "import base64; open('build/Payload/XHSDownloader.app/SplashDark.jpg','wb').write(base64.b64decode(open('app/splash-dark.b64').read()))"
 
 echo "== 3. package IPA =="
 cd build

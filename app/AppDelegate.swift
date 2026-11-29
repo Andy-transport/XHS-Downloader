@@ -1,8 +1,13 @@
 import UIKit
 import WebKit
 import Photos
+import AVFoundation
 
-// Universal download 1.0.0 build 6 — Swift + UIKit + WebKit + Photos.
+// Professional Tool 1.0.0 build 12 — Swift + UIKit + WebKit + Photos
+// + AVFoundation. Merged build: the original Xiaohongshu + Douyin
+// downloader (build 11) plus DKTool's features reimplemented in
+// Swift (Kuaishou parsing, audio extraction, Douyin quality
+// candidates). Native Apple UI, SDK 27.2.
 // Flow: paste a Xiaohongshu or Douyin share text/link -> detect platform ->
 // resolve short links (xhslink / v.douyin.com) -> hidden WKWebView loads
 // the note page and extracts the embedded state (Xiaohongshu:
@@ -23,9 +28,61 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         window = UIWindow(frame: UIScreen.main.bounds)
-        window?.rootViewController = DownloaderViewController()
+        window?.rootViewController = SplashViewController()
         window?.makeKeyAndVisible()
         return true
+    }
+}
+
+// MARK: - Splash (Professional Tool, build 12)
+//
+// User-supplied light/dark splash images (white bg + black text in
+// light mode, black bg + white text in dark mode, "Professional
+// Tool" at the bottom). The image view fills the whole screen with
+// .scaleAspectFit over a systemBackground view background: the
+// image background is solid white/black, so on any screen size the
+// image fits entirely (text never cropped) and the surrounding
+// area blends seamlessly — no visible bars, auto-fits every size.
+
+class SplashViewController: UIViewController {
+    private var splashImageView: UIImageView!
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        splashImageView = UIImageView()
+        splashImageView.contentMode = .scaleAspectFit
+        splashImageView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(splashImageView)
+        NSLayoutConstraint.activate([
+            splashImageView.topAnchor.constraint(equalTo: view.topAnchor),
+            splashImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            splashImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            splashImageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        refreshSplashImage()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self = self, let window = self.view.window else { return }
+            let main = DownloaderViewController()
+            UIView.transition(with: window, duration: 0.25, options: .transitionCrossDissolve, animations: {
+                window.rootViewController = main
+            }, completion: nil)
+        }
+    }
+
+    func refreshSplashImage() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let name = dark ? "SplashDark" : "SplashLight"
+        if let path = Bundle.main.path(forResource: name, ofType: "jpg") {
+            splashImageView.image = UIImage(contentsOfFile: path)
+        } else {
+            splashImageView.image = UIImage(named: name)
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        refreshSplashImage()
     }
 }
 
@@ -38,17 +95,22 @@ struct MediaItem {
     let fallbackURL: String?
     let thumbURL: String
     let duration: Double // seconds, 0 when unknown
-    let platform: String // "xhs" or "douyin" (drives the Referer header)
+    let platform: String // "xhs" / "douyin" / "kuaishou" (drives the Referer header)
     // All video URL candidates, in try order (build 8). For Douyin:
     // every play_addr URL's play variant, then every original playwm
     // URL, then download_addr URLs. For XHS video: primary + fallback.
     // Empty for images and for items built before build 8 — the
     // download loop falls back to primaryURL/fallbackURL then.
     let videoURLs: [String]
+    // Direct audio URLs + title from the note's music info (build 12,
+    // DKTool audio feature). Empty when the platform gave none; the
+    // audio button then extracts audio from the video instead.
+    let audioURLs: [String]
+    let audioTitle: String
     // Explicit init (build 8 fix): the build-8 run failed with
     // "extra argument 'videoURLs' in call" at both call sites that
     // pass it, so the memberwise init is not relied on anymore.
-    init(id: String, kind: String, primaryURL: String, fallbackURL: String?, thumbURL: String, duration: Double, platform: String, videoURLs: [String] = []) {
+    init(id: String, kind: String, primaryURL: String, fallbackURL: String?, thumbURL: String, duration: Double, platform: String, videoURLs: [String] = [], audioURLs: [String] = [], audioTitle: String = "") {
         self.id = id
         self.kind = kind
         self.primaryURL = primaryURL
@@ -57,6 +119,8 @@ struct MediaItem {
         self.duration = duration
         self.platform = platform
         self.videoURLs = videoURLs
+        self.audioURLs = audioURLs
+        self.audioTitle = audioTitle
     }
 }
 
@@ -72,6 +136,10 @@ struct NoteInfo {
 let xhsDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 let xhsReferer = "https://www.xiaohongshu.com/"
 let douyinReferer = "https://www.douyin.com/"
+let kuaishouReferer = "https://v.m.chenzhongtech.com/"
+// Kuaishou mobile pages (and DKTool) use an iPhone Safari UA; the
+// desktop UA gets a different, emptier page from chenzhongtech.
+let kuaishouMobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
 // MARK: - Redirect-preserving downloads (build 4)
 //
@@ -121,7 +189,7 @@ func syncWebViewCookies(from webView: WKWebView) {
         let store = HTTPCookieStorage.shared
         for cookie in cookies {
             let domain = cookie.domain.lowercased()
-            if domain.contains("douyin.com") || domain.contains("xhscdn.com") || domain.contains("xiaohongshu.com") {
+            if domain.contains("douyin.com") || domain.contains("xhscdn.com") || domain.contains("xiaohongshu.com") || domain.contains("kuaishou.com") || domain.contains("chenzhongtech.com") || domain.contains("yximgs.com") {
                 store.setCookie(cookie)
             }
         }
@@ -133,7 +201,7 @@ func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInte
     guard let url = URL(string: urlString) else { return nil }
     var request = URLRequest(url: url)
     request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-    request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+    request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
     request.timeoutInterval = timeout
     return request
 }
@@ -197,6 +265,7 @@ func isValidMP4Data(_ data: Data) -> Bool {
 enum SharePlatform: String {
     case xiaohongshu = "xhs"
     case douyin = "douyin"
+    case kuaishou = "kuaishou"
 }
 
 // Platform detection from the pasted URL: douyin.com / iesdouyin.com /
@@ -204,6 +273,7 @@ enum SharePlatform: String {
 func detectPlatform(from urlString: String) -> SharePlatform? {
     let lower = urlString.lowercased()
     if lower.contains("douyin.com") || lower.contains("iesdouyin.com") { return .douyin }
+    if lower.contains("kuaishou.com") || lower.contains("chenzhongtech.com") || lower.contains("gifshow.com") { return .kuaishou }
     if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") || lower.contains("xhslink.cn") { return .xiaohongshu }
     return nil
 }
@@ -222,6 +292,46 @@ func extractDouyinID(from urlString: String) -> String? {
 
 func buildDouyinPageURL(videoID: String) -> String {
     return "https://www.douyin.com/video/\(videoID)"
+}
+
+// Kuaishou photo id (build 12, DKTool reimplementation): from
+// ?photoId=<id> or /fw/photo/<id> or /fw/long-video/<id>.
+// DKTool's patterns: [?&]photoId=([A-Za-z0-9_\-]{6,}) and
+// /fw/(?:photo|long-video)/([A-Za-z0-9_\-]{6,}).
+func extractKuaishouPhotoID(from urlString: String) -> String? {
+    let patterns = ["[?&]photoId=([A-Za-z0-9_\\-]{6,})", "/fw/(?:photo|long-video)/([A-Za-z0-9_\\-]{6,})"]
+    for pattern in patterns {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { continue }
+        let range = NSRange(urlString.startIndex..., in: urlString)
+        if let match = regex.firstMatch(in: urlString, options: [], range: range),
+           let idRange = Range(match.range(at: 1), in: urlString) {
+            return String(urlString[idRange])
+        }
+    }
+    return nil
+}
+
+func buildKuaishouPageURL(photoID: String) -> String {
+    return "https://v.m.chenzhongtech.com/fw/photo/\(photoID)"
+}
+
+// Douyin quality candidates (build 12, DKTool reimplementation):
+// DKTool probes https://aweme.snssdk.com/aweme/v1/play/ with
+// video_id + ratio (1080p / 720p / 540p / 360p). The video_id is
+// taken from the play_addr URLs the page state already gave us;
+// these URLs are appended after the page-state candidates, in
+// quality order, so the download loop tries them as extra sources.
+func douyinQualityCandidates(playURLs: [String]) -> [String] {
+    var vid = ""
+    for url in playURLs {
+        if let range = url.range(of: "video_id=") {
+            let rest = url[range.upperBound...]
+            let id = rest.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+            if id.count >= 20 { vid = String(id); break }
+        }
+    }
+    guard !vid.isEmpty else { return [] }
+    return ["1080p", "720p", "540p", "360p"].map { "https://aweme.snssdk.com/aweme/v1/play/?video_id=\(vid)&ratio=\($0)&line=0" }
 }
 
 // Douyin video URLs: primary = first play_addr URL with "playwm"
@@ -447,6 +557,15 @@ func normalizeDouyinItem(_ item: [String: Any]) -> [String: Any] {
     } else {
         out["type"] = images.isEmpty ? "" : "image"
     }
+    // Music / audio (build 12, DKTool audio feature): Douyin items
+    // carry music.play_url.url_list — the direct audio stream.
+    if let music = item["music"] as? [String: Any] {
+        var audioURLs: [String] = []
+        if let playURL = music["play_url"] as? [String: Any],
+           let list = playURL["url_list"] as? [String] { audioURLs = list }
+        out["audioUrls"] = audioURLs
+        out["audioTitle"] = music["title"] as? String ?? music["name"] as? String ?? ""
+    }
     return out
 }
 
@@ -469,7 +588,8 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
     if let video = dict["video"] as? [String: Any] {
         let playURLs = video["playAddrUrls"] as? [String] ?? []
         let downloadURLs = video["downloadAddrUrls"] as? [String] ?? []
-        let candidates = resolveDouyinVideoCandidates(playURLs: playURLs, downloadURLs: downloadURLs)
+        var candidates = resolveDouyinVideoCandidates(playURLs: playURLs, downloadURLs: downloadURLs)
+        for q in douyinQualityCandidates(playURLs: playURLs) where !candidates.contains(q) { candidates.append(q) }
         let resolved = resolveDouyinVideoURLs(playURLs)
         if !resolved.primary.isEmpty {
             isVideo = true
@@ -479,8 +599,40 @@ func douyinNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], titl
             let cover = video["coverUrl"] as? String ?? ""
             var thumb = cover
             if thumb.isEmpty, let first = out.first { thumb = first.thumbURL }
-            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates))
+            let audioURLs = dict["audioUrls"] as? [String] ?? []
+            let audioTitle = dict["audioTitle"] as? String ?? ""
+            out.append(MediaItem(id: "dy-video-0", kind: "video", primaryURL: resolved.primary, fallbackURL: resolved.fallback, thumbURL: thumb, duration: duration, platform: "douyin", videoURLs: candidates, audioURLs: audioURLs, audioTitle: audioTitle))
         }
+    }
+    if out.isEmpty { return nil }
+    return (out, title, author, isVideo)
+}
+
+
+// Convert one normalised Kuaishou dict (JS extractor output) into
+// media items (build 12). Video: videoUrl. Images: images[].url
+// (atlas posts and single-image posts). Audio URLs from the post's
+// music info ride along on every item so the audio button works
+// for image posts with music too (DKTool does the same).
+func kuaishouNormalizedToItems(_ dict: [String: Any]) -> (items: [MediaItem], title: String, author: String, isVideo: Bool)? {
+    let title = dict["title"] as? String ?? ""
+    let author = dict["author"] as? String ?? ""
+    let audioURLs = dict["audioUrls"] as? [String] ?? []
+    let audioTitle = dict["audioTitle"] as? String ?? ""
+    var out: [MediaItem] = []
+    var isVideo = false
+    if let images = dict["images"] as? [[String: Any]] {
+        for (i, im) in images.enumerated() {
+            let url = im["url"] as? String ?? ""
+            if url.isEmpty { continue }
+            out.append(MediaItem(id: "ks-img-\(i)", kind: "image", primaryURL: url, fallbackURL: nil, thumbURL: url, duration: 0, platform: "kuaishou", audioURLs: audioURLs, audioTitle: audioTitle))
+        }
+    }
+    let videoURL = dict["videoUrl"] as? String ?? ""
+    if !videoURL.isEmpty {
+        isVideo = true
+        let thumb = out.first?.thumbURL ?? ""
+        out.append(MediaItem(id: "ks-video-0", kind: "video", primaryURL: videoURL, fallbackURL: nil, thumbURL: thumb, duration: 0, platform: "kuaishou", videoURLs: [videoURL], audioURLs: audioURLs, audioTitle: audioTitle))
     }
     if out.isEmpty { return nil }
     return (out, title, author, isVideo)
@@ -694,7 +846,7 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
         self.webView = wv
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
         request.timeoutInterval = 60
         wv.load(request)
         let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器内下载也失败：超时）。") }
@@ -884,7 +1036,7 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
         self.webView = wv
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : xhsReferer, forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
         request.timeoutInterval = 60
         wv.load(request)
         let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器下载失败：超时）。") }
@@ -1008,6 +1160,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     var infoLabel: UILabel!
     var parseButton: UIButton!
     var saveButton: UIButton!
+    var audioButton: UIButton!
     var selectAllButton: UIButton!
     var openNoteButton: UIButton!
     var collectionView: UICollectionView!
@@ -1129,7 +1282,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
         // 1. Big title: the app's new name.
         let titleLabel = UILabel()
-        titleLabel.text = "Universal download"
+        titleLabel.text = "Professional Tool"
         titleLabel.font = .boldSystemFont(ofSize: 32)
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = 0.75
@@ -1165,7 +1318,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         cardView.addSubview(linkTextView)
 
         placeholderLabel = UILabel()
-        placeholderLabel.text = "在这里粘贴小红书或抖音的分享链接"
+        placeholderLabel.text = "在这里粘贴小红书、抖音或快手的分享链接"
         placeholderLabel.font = .systemFont(ofSize: 19)
         placeholderLabel.textColor = .placeholderText
         placeholderLabel.isUserInteractionEnabled = false
@@ -1216,7 +1369,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
         // 5. Status line.
         statusLabel = UILabel()
-        statusLabel.text = "在小红书或抖音点分享 → 复制链接，粘贴到上面，再点解析下载。"
+        statusLabel.text = "在小红书、抖音或快手点分享 → 复制链接，粘贴到上面，再点解析下载。"
         statusLabel.font = .systemFont(ofSize: 16)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
@@ -1297,6 +1450,18 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         stack.addArrangedSubview(save.container)
         stack.setCustomSpacing(12, after: save.container)
 
+        // 10b. Audio extraction button (build 12, DKTool feature):
+        // downloads the selected video's audio — the platform's
+        // direct audio URL when one was parsed, otherwise audio
+        // extracted from the video file as .m4a — then opens the
+        // share sheet so it can be saved or sent.
+        let audio = makeGlassButton(title: "提取音频")
+        audioButton = audio.button
+        audioButton.addTarget(self, action: #selector(didTapAudio), for: .touchUpInside)
+        styleBigButton(audioButton, tint: saveGray, foreground: saveDisabledText, title: "提取音频", prominent: false)
+        stack.addArrangedSubview(audio.container)
+        stack.setCustomSpacing(12, after: audio.container)
+
         // 11. Footer disclaimer.
         let footerLabel = UILabel()
         footerLabel.text = "仅供个人保存，请尊重原作者，不要商用转载。"
@@ -1309,13 +1474,18 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         // Content column: full width minus 24pt margins on iPhone, capped
         // at 700pt and centered on iPad (build 10 iPad adaptation) so the
         // cards and buttons don't stretch across a tablet screen.
+        // The width constraint is 999, not defaultHigh: at 750 it tied
+        // with labels' compression resistance and the column overflowed
+        // the iPhone screen (build 11 bug). The content guide is kept at
+        // least frame-wide so the centered column centers on screen.
         let stackWidth = stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -48)
-        stackWidth.priority = .defaultHigh
+        stackWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            scrollView.contentLayoutGuide.widthAnchor.constraint(greaterThanOrEqualTo: scrollView.frameLayoutGuide.widthAnchor),
             stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -24),
@@ -1418,6 +1588,9 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         } else {
             styleBigButton(saveButton, tint: accentRed, foreground: .white, title: title, prominent: true)
         }
+        let hasAudioTarget = selectedItems.contains(where: { $0.kind == "video" || !$0.audioURLs.isEmpty })
+        audioButton.isEnabled = hasAudioTarget
+        styleBigButton(audioButton, tint: hasAudioTarget ? accentRed : saveGray, foreground: hasAudioTarget ? .white : saveDisabledText, title: "提取音频", prominent: hasAudioTarget)
     }
 
     // MARK: - Top buttons
@@ -1485,16 +1658,16 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         guard !isParsing else { return }
         let text = linkTextView.text ?? ""
         guard let firstURL = extractFirstURL(from: text) else {
-            fail("链接里没有找到小红书或抖音的地址，请检查复制的链接。")
+            fail("链接里没有找到小红书、抖音或快手的地址，请检查复制的链接。")
             return
         }
         guard let platform = detectPlatform(from: firstURL) else {
-            fail("只支持小红书和抖音的分享链接，请检查复制的链接。")
+            fail("只支持小红书、抖音和快手的分享链接，请检查复制的链接。")
             return
         }
         isParsing = true
         currentPlatform = platform
-        currentPlatformLabel = platform == .douyin ? "抖音" : "小红书"
+        currentPlatformLabel = platform == .douyin ? "抖音" : (platform == .kuaishou ? "快手" : "小红书")
         setStatus("正在解析链接…")
         if platform == .douyin {
             resolveDouyinLink(firstURL) { [weak self] finalURL in
@@ -1506,6 +1679,19 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 let pageURL = buildDouyinPageURL(videoID: videoID)
                 self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: pageURL)
                 self.parseDouyinWithWebView(pageURL: pageURL)
+            }
+            return
+        }
+        if platform == .kuaishou {
+            resolveKuaishouLink(firstURL) { [weak self] finalURL in
+                guard let self = self else { return }
+                guard let photoID = extractKuaishouPhotoID(from: finalURL) ?? extractKuaishouPhotoID(from: firstURL) else {
+                    self.fail("链接里没有找到快手视频地址，请检查复制的链接。")
+                    return
+                }
+                let pageURL = buildKuaishouPageURL(photoID: photoID)
+                self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: pageURL)
+                self.parseKuaishouWithWebView(pageURL: pageURL)
             }
             return
         }
@@ -1542,6 +1728,27 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         }.resume()
     }
 
+    // Kuaishou share links (v.kuaishou.com / www.kuaishou.com/f/...)
+    // redirect to the real photo page on chenzhongtech; URLSession
+    // follows redirects and the final response.url carries the
+    // photoId. Direct chenzhongtech links pass through unchanged.
+    func resolveKuaishouLink(_ urlString: String, completion: @escaping (String) -> Void) {
+        guard let url = URL(string: urlString) else { completion(urlString); return }
+        let host = url.host ?? ""
+        guard host.contains("kuaishou.com") else {
+            completion(urlString)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(kuaishouReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 20
+        URLSession.shared.dataTask(with: request) { _, response, _ in
+            let final = response?.url?.absoluteString ?? urlString
+            DispatchQueue.main.async { completion(final) }
+        }.resume()
+    }
+
     // xhslink.com / xhslink.cn short links redirect to the real note URL.
     // URLSession follows redirects; the final response.url is the real URL.
     func resolveShortLink(_ urlString: String, completion: @escaping (String) -> Void) {
@@ -1564,6 +1771,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // MARK: - Primary parse: hidden WKWebView
 
     func parseWithWebView(pageURL: String) {
+        webView.customUserAgent = xhsDesktopUA
         guard let url = URL(string: pageURL) else {
             fail("链接里没有找到小红书地址，请检查复制的链接.")
             return
@@ -1586,6 +1794,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // MARK: - Primary parse (Douyin): hidden WKWebView
 
     func parseDouyinWithWebView(pageURL: String) {
+        webView.customUserAgent = xhsDesktopUA
         guard let url = URL(string: pageURL) else {
             fail("链接里没有找到抖音视频地址，请检查复制的链接。")
             return
@@ -1605,6 +1814,29 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         webView.load(request)
     }
 
+    // MARK: - Primary parse (Kuaishou): hidden WKWebView
+
+    func parseKuaishouWithWebView(pageURL: String) {
+        webView.customUserAgent = kuaishouMobileUA
+        guard let url = URL(string: pageURL) else {
+            fail("链接里没有找到快手视频地址，请检查复制的链接。")
+            return
+        }
+        webDone = false
+        webTimeout?.invalidate()
+        webTimeout = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
+            guard let self = self, !self.webDone else { return }
+            self.webDone = true
+            self.webView.stopLoading()
+            self.setStatus("网页加载超时，改用直接读取页面…")
+            self.fallbackKuaishouParse(pageURL: pageURL)
+        }
+        var request = URLRequest(url: url)
+        request.setValue(kuaishouReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 25
+        webView.load(request)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !webDone else { return }
         // The page's session cookies are what Douyin binds its play URLs
@@ -1613,7 +1845,12 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         syncWebViewCookies(from: webView)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self, !self.webDone else { return }
-            let js = self.currentPlatform == .douyin ? Self.douyinJsExtractor : Self.jsExtractor
+            let js: String
+            switch self.currentPlatform {
+            case .douyin: js = Self.douyinJsExtractor
+            case .kuaishou: js = Self.kuaishouJsExtractor
+            case .xiaohongshu: js = Self.jsExtractor
+            }
             self.webView.evaluateJavaScript(js) { [weak self] result, _ in
                 guard let self = self, !self.webDone else { return }
                 guard let jsonString = result as? String,
@@ -1622,31 +1859,32 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                       let dict = obj as? [String: Any] else {
                     self.webDone = true
                     self.webTimeout?.invalidate()
-                    if self.currentPlatform == .douyin {
-                        self.fallbackDouyinParse(pageURL: self.currentNote?.pageURL ?? "")
-                    } else {
-                        self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
-                    }
+                    self.fallbackForCurrentPlatform()
                     return
                 }
                 if dict["error"] != nil {
                     self.webDone = true
                     self.webTimeout?.invalidate()
-                    if self.currentPlatform == .douyin {
-                        self.fallbackDouyinParse(pageURL: self.currentNote?.pageURL ?? "")
-                    } else {
-                        self.fallbackParse(pageURL: self.currentNote?.pageURL ?? "")
-                    }
+                    self.fallbackForCurrentPlatform()
                     return
                 }
                 self.webDone = true
                 self.webTimeout?.invalidate()
-                if self.currentPlatform == .douyin {
-                    self.handleParsedDouyinNote(dict)
-                } else {
-                    self.handleParsedNote(dict)
+                switch self.currentPlatform {
+                case .douyin: self.handleParsedDouyinNote(dict)
+                case .kuaishou: self.handleParsedKuaishouNote(dict)
+                case .xiaohongshu: self.handleParsedNote(dict)
                 }
             }
+        }
+    }
+
+    func fallbackForCurrentPlatform() {
+        let pageURL = currentNote?.pageURL ?? ""
+        switch currentPlatform {
+        case .douyin: fallbackDouyinParse(pageURL: pageURL)
+        case .kuaishou: fallbackKuaishouParse(pageURL: pageURL)
+        case .xiaohongshu: fallbackParse(pageURL: pageURL)
         }
     }
 
@@ -1654,11 +1892,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         guard !webDone else { return }
         webDone = true
         webTimeout?.invalidate()
-        if currentPlatform == .douyin {
-            fallbackDouyinParse(pageURL: currentNote?.pageURL ?? "")
-        } else {
-            fallbackParse(pageURL: currentNote?.pageURL ?? "")
-        }
+        fallbackForCurrentPlatform()
     }
 
     // JS extractor: reads window.__INITIAL_STATE__.note.noteDetailMap and
@@ -1724,7 +1958,10 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
           return null;
         }
         function toOut(item) {
-          var out = {title: item.desc || '', author: (item.author && item.author.nickname) || '', type: '', video: null, images: []};
+          var out = {title: item.desc || '', author: (item.author && item.author.nickname) || '', type: '', video: null, images: [], audioUrls: [], audioTitle: ''};
+          var music = item.music || {};
+          if (music.play_url && music.play_url.url_list) { for (var ai = 0; ai < music.play_url.url_list.length; ai++) { if (music.play_url.url_list[ai]) out.audioUrls.push(music.play_url.url_list[ai]); } }
+          out.audioTitle = music.title || music.name || '';
           var ims = item.images || [];
           for (var i = 0; i < ims.length; i++) {
             var u = (ims[i].url_list && ims[i].url_list[0]) || '';
@@ -1760,6 +1997,72 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
           if (it2) return JSON.stringify(toOut(it2));
         }
         return JSON.stringify({error: 'no_douyin_state'});
+      } catch (e) {
+        return JSON.stringify({error: 'js:' + String(e)});
+      }
+    })();
+    """
+
+
+    // Kuaishou JS extractor (build 12, DKTool reimplementation):
+    // window.INIT_STATE keys are Caesar-shifted by +1; unshift them
+    // and find the 'simple/info' node, whose photo carries
+    // mainMvUrls (video), ext_params.atlas (image set), coverUrls
+    // (single image), caption/userName, and music info for audio.
+    // Returns the normalised JSON shape kuaishouNormalizedToItems
+    // consumes: title / author / type / videoUrl / images / audio.
+    static let kuaishouJsExtractor = """
+    (function(){
+      try {
+        if (String(location.href).indexOf('captcha') >= 0) return JSON.stringify({error: 'captcha'});
+        var S = window.INIT_STATE || {};
+        var keys = Object.keys(S);
+        function unshift(x) { var r = ''; for (var i = 0; i < x.length; i++) { var c = x.charCodeAt(i); r += (c > 32 && c < 127) ? String.fromCharCode(c - 1) : x[i]; } return r; }
+        var node = null;
+        for (var i = 0; i < keys.length; i++) { if (unshift(keys[i]).indexOf('simple/info') >= 0) { node = S[keys[i]]; break; } }
+        if (!node || !node.photo) return JSON.stringify({error: 'no_kuaishou_state'});
+        var p = node.photo;
+        var out = {title: '', author: '', type: '', videoUrl: '', width: 0, height: 0, images: [], audioUrls: [], audioTitle: ''};
+        out.title = String(p.caption || '').split('\\n')[0];
+        out.author = p.userName || '';
+        function addAudio(u) { if (typeof u === 'string' && u.indexOf('http') === 0 && out.audioUrls.indexOf(u) < 0) out.audioUrls.push(u); }
+        function walkAudio(x, d) {
+          if (d > 6 || x == null) return;
+          if (typeof x === 'string') { addAudio(x); return; }
+          if (Array.isArray(x)) { for (var j = 0; j < x.length; j++) walkAudio(x[j], d + 1); return; }
+          if (typeof x !== 'object') return;
+          var fields = ['url', 'url_list', 'urlList', 'urls', 'src', 'play_url', 'playUrl', 'audio_url', 'audioUrl'];
+          for (var f = 0; f < fields.length; f++) { if (x[fields[f]] !== undefined) walkAudio(x[fields[f]], d + 1); }
+        }
+        var single = node.single || (p.ext_params && p.ext_params.single) || {};
+        if (typeof single.music === 'string' && single.music) {
+          if (single.music.indexOf('http') === 0) { addAudio(single.music); }
+          else {
+            var cds = single.musicCdnList || [];
+            for (var ci = 0; ci < cds.length; ci++) {
+              var cd = typeof cds[ci] === 'string' ? cds[ci] : cds[ci].cdn;
+              if (cd) addAudio('https://' + String(cd).replace(/^https?:\\/\\//, '').replace(/\\/$/, '') + '/' + single.music.replace(/^\\//, ''));
+            }
+          }
+        }
+        var ksMusic = p.music || {};
+        walkAudio(ksMusic, 0);
+        out.audioTitle = ksMusic.name || ksMusic.title || '';
+        if (p.mainMvUrls && p.mainMvUrls.length > 0 && p.mainMvUrls[0].url) {
+          out.type = 'video';
+          out.videoUrl = p.mainMvUrls[0].url;
+          out.width = p.width || 0;
+          out.height = p.height || 0;
+        } else if (p.ext_params && p.ext_params.atlas && p.ext_params.atlas.list && p.ext_params.atlas.list.length) {
+          var at = p.ext_params.atlas;
+          var cdn = (at.cdn && at.cdn.length) ? at.cdn[0] : 'p4.a.yximgs.com';
+          out.type = 'image';
+          for (var k = 0; k < at.list.length; k++) { out.images.push({url: 'https://' + cdn + at.list[k]}); }
+        } else if (p.coverUrls && p.coverUrls.length > 0 && p.coverUrls[0].url) {
+          out.type = 'image';
+          out.images.push({url: p.coverUrls[0].url});
+        }
+        return JSON.stringify(out);
       } catch (e) {
         return JSON.stringify({error: 'js:' + String(e)});
       }
@@ -1813,6 +2116,14 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
     func handleParsedNote(_ dict: [String: Any]) {
         guard let parsed = noteToItems(dict) else {
+            fail("未找到图片或视频。")
+            return
+        }
+        finishParse(items: parsed.items, title: parsed.title, author: parsed.author, isVideo: parsed.isVideo)
+    }
+
+    func handleParsedKuaishouNote(_ dict: [String: Any]) {
+        guard let parsed = kuaishouNormalizedToItems(dict) else {
             fail("未找到图片或视频。")
             return
         }
@@ -2090,6 +2401,185 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         return out
     }
 
+    // MARK: - Fallback parse (Kuaishou): fetch page HTML
+
+    func fallbackKuaishouParse(pageURL: String) {
+        guard let url = URL(string: pageURL), !pageURL.isEmpty else {
+            fail("解析失败，可能是链接过期，请重新复制。")
+            return
+        }
+        if let wv = self.webView { syncWebViewCookies(from: wv) }
+        setStatus("正在直接读取快手页面…")
+        var request = URLRequest(url: url)
+        request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(kuaishouReferer, forHTTPHeaderField: "Referer")
+        request.timeoutInterval = 25
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            guard let self = self else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let data = data, let html = String(data: data, encoding: .utf8), !html.isEmpty else {
+                DispatchQueue.main.async { self.fail("解析失败，可能是链接过期，请重新复制。") }
+                return
+            }
+            if status == 404 {
+                DispatchQueue.main.async { self.fail("该视频私密、已删除或需登录。") }
+                return
+            }
+            if let scanned = self.scanKuaishouHTML(html) {
+                DispatchQueue.main.async {
+                    self.finishParse(items: scanned, title: "", author: "", isVideo: scanned.contains(where: { $0.kind == "video" }))
+                }
+                return
+            }
+            DispatchQueue.main.async { self.fail("解析失败，可能是链接过期或快手风控验证，请重新复制。") }
+        }.resume()
+    }
+
+    // Last resort: scan the raw HTML for Kuaishou CDN media URLs
+    // (mp4 video files and yximgs image hosts).
+    func scanKuaishouHTML(_ html: String) -> [MediaItem]? {
+        func scan(pattern: String) -> [String] {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+            let matches = regex.matches(in: html, options: [], range: NSRange(html.startIndex..., in: html))
+            var seen = Set<String>()
+            var out: [String] = []
+            for m in matches {
+                guard let r = Range(m.range, in: html) else { continue }
+                var s = String(html[r])
+                while let last = s.last, ".,;:!?)]\"'".contains(last) { s.removeLast() }
+                if seen.insert(s).inserted { out.append(s) }
+            }
+            return out
+        }
+        let videos = scan(pattern: "https://[^\"'\\s<>]+\\.mp4[^\"'\\s<>]*")
+        let images = scan(pattern: "https://[^\"'\\s<>]*yximgs\\.com/[^\"'\\s<>]+")
+        if images.isEmpty && videos.isEmpty { return nil }
+        var out: [MediaItem] = []
+        for (i, u) in images.enumerated() {
+            out.append(MediaItem(id: "ks-scan-img-\(i)", kind: "image", primaryURL: u, fallbackURL: nil, thumbURL: u, duration: 0, platform: "kuaishou"))
+        }
+        for (i, u) in videos.enumerated() {
+            out.append(MediaItem(id: "ks-scan-video-\(i)", kind: "video", primaryURL: u, fallbackURL: nil, thumbURL: images.first ?? "", duration: 0, platform: "kuaishou"))
+        }
+        return out
+    }
+
+    // MARK: - Audio extraction (build 12, DKTool feature)
+
+    @objc func didTapAudio() {
+        let targets = selectedItems.filter { $0.kind == "video" || !$0.audioURLs.isEmpty }
+        guard let item = targets.first else {
+            setStatus("先解析一个视频，再点提取音频。")
+            return
+        }
+        setStatus("正在提取音频…")
+        if let audioURL = item.audioURLs.first, !audioURL.isEmpty {
+            downloadAudioFile(urlString: audioURL, platform: item.platform, title: item.audioTitle) { [weak self] fileURL, failure in
+                guard let self = self else { return }
+                if let fileURL = fileURL {
+                    DispatchQueue.main.async { self.presentAudioShare(fileURL: fileURL) }
+                } else if item.kind == "video" {
+                    self.extractAudioFromVideo(item: item)
+                } else {
+                    DispatchQueue.main.async { self.setStatus(failure ?? "音频下载失败，请重新复制链接再试。") }
+                }
+            }
+            return
+        }
+        extractAudioFromVideo(item: item)
+    }
+
+    // Download a direct audio URL into Documents/ProfessionalToolAudio.
+    // The file keeps the URL's extension when it looks like an audio
+    // file, otherwise .m4a. DKTool re-encodes to MP3 with LAME; this
+    // build keeps the platform's original audio file (usually AAC/
+    // MP3 already) and falls back to .m4a extraction below.
+    func downloadAudioFile(urlString: String, platform: String, title: String, completion: @escaping (URL?, String?) -> Void) {
+        guard let request = mediaRequest(urlString: urlString, platform: platform, timeout: 300) else {
+            completion(nil, "音频下载失败（链接无效）")
+            return
+        }
+        let host = request.url?.host ?? "未知"
+        mediaSession.downloadTask(with: request) { location, response, _ in
+            guard let http = response as? HTTPURLResponse else {
+                completion(nil, "音频下载失败（网络错误，\(host)）")
+                return
+            }
+            guard http.statusCode == 200, let location = location else {
+                completion(nil, "音频下载失败（HTTP \(http.statusCode)，\(host)）")
+                return
+            }
+            let ext = (URL(string: urlString)?.pathExtension ?? "").lowercased()
+            let safeExt = ["mp3", "m4a", "aac", "wav", "flac", "ogg"].contains(ext) ? ext : "m4a"
+            let dest = self.audioFileURL(title: title, ext: safeExt)
+            do {
+                try FileManager.default.moveItem(at: location, to: dest)
+            } catch {
+                completion(nil, "音频下载失败（无法保存文件，\(host)）")
+                return
+            }
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+               let size = attrs[.size] as? NSNumber, size.intValue < 1024 {
+                try? FileManager.default.removeItem(at: dest)
+                completion(nil, "音频下载失败（文件太小，仅 \(byteCountText(size.intValue))）")
+                return
+            }
+            completion(dest, nil)
+        }.resume()
+    }
+
+    // No direct audio URL: download the video, then export its audio
+    // track as .m4a with AVFoundation (native, no LAME needed).
+    func extractAudioFromVideo(item: MediaItem) {
+        downloadVideoFile(item: item) { [weak self] fileURL, failure in
+            guard let self = self else { return }
+            guard let fileURL = fileURL else {
+                DispatchQueue.main.async { self.setStatus(failure ?? "视频下载失败，没法提取音频。") }
+                return
+            }
+            let asset = AVURLAsset(url: fileURL)
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+                try? FileManager.default.removeItem(at: fileURL)
+                DispatchQueue.main.async { self.setStatus("这个视频没法提取音频。") }
+                return
+            }
+            let outURL = self.audioFileURL(title: item.audioTitle, ext: "m4a")
+            exporter.outputURL = outURL
+            exporter.outputFileType = .m4a
+            exporter.exportAsynchronously { [weak self] in
+                try? FileManager.default.removeItem(at: fileURL)
+                guard let self = self else { return }
+                if exporter.status == .completed {
+                    DispatchQueue.main.async { self.presentAudioShare(fileURL: outURL) }
+                } else {
+                    let reason = exporter.error?.localizedDescription ?? "未知原因"
+                    DispatchQueue.main.async { self.setStatus("音频提取失败（\(reason)）。") }
+                }
+            }
+        }
+    }
+
+    func audioFileURL(title: String, ext: String) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent("ProfessionalToolAudio", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        var base = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty { base = "audio" }
+        base = base.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "_")
+        if base.count > 40 { base = String(base.prefix(40)) }
+        return dir.appendingPathComponent("\(base)-\(UUID().uuidString.prefix(8))").appendingPathExtension(ext)
+    }
+
+    func presentAudioShare(fileURL: URL) {
+        setStatus("音频已提取，点分享保存或发送。")
+        let share = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let pop = share.popoverPresentationController {
+            pop.sourceView = audioButton
+            pop.sourceRect = audioButton.bounds
+        }
+        present(share, animated: true, completion: nil)
+    }
+
     // MARK: - Save to Photos
 
     var selectedItems: [MediaItem] {
@@ -2114,7 +2604,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.setStatus("没有相册访问权限，请在设置里允许本 App 访问照片。")
-                    self.showAlert(title: "需要相册权限", message: "请在“设置 → Universal download → 照片”里允许访问照片，再回来保存。")
+                    self.showAlert(title: "需要相册权限", message: "请在“设置 → Professional Tool → 照片”里允许访问照片，再回来保存。")
                 }
                 return
             }
