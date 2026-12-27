@@ -44,6 +44,28 @@ python3 app/decode_icons.py build/Payload/XHSDownloader.app
 python3 -c "import base64; open('build/Payload/XHSDownloader.app/SplashLight.jpg','wb').write(base64.b64decode(open('app/splash-light.b64').read()))"
 python3 -c "import base64; open('build/Payload/XHSDownloader.app/SplashDark.jpg','wb').write(base64.b64decode(open('app/splash-dark.b64').read()))"
 
+
+echo "== 2b. boundless Assets.car via actool =="
+python3 - <<'PYEOF'
+import base64, json, pathlib
+root=pathlib.Path('boundless/Assets.xcassets')
+icon=root/'AppIcon.appiconset'; icon.mkdir(parents=True,exist_ok=True)
+data=base64.b64decode(open('boundless/icon1024.b64').read())
+(icon/'icon-1024.png').write_bytes(data); (icon/'icon-1024-dark.png').write_bytes(data)
+(icon/'Contents.json').write_text(json.dumps({"images":[
+ {"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"},
+ {"appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"icon-1024-dark.png","idiom":"universal","platform":"ios","size":"1024x1024"}],
+ "info":{"author":"xcode","version":1}},indent=2))
+fn=root/'FunctionCoordinateSystem.imageset'; fn.mkdir(parents=True,exist_ok=True)
+(fn/'FunctionCoordinateSystem.png').write_bytes(base64.b64decode(open('boundless/function.b64').read()))
+(fn/'Contents.json').write_text(json.dumps({"images":[{"filename":"FunctionCoordinateSystem.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}},indent=2))
+(root/'Contents.json').write_text(json.dumps({"info":{"author":"xcode","version":1}},indent=2))
+print('xcassets ready')
+PYEOF
+xcrun actool boundless/Assets.xcassets --compile build/Payload/XHSDownloader.app --platform iphoneos --minimum-deployment-target 26.0 --app-icon AppIcon --output-partial-info-plist build/boundless-partial.plist
+ls -l build/Payload/XHSDownloader.app/Assets.car
+cp build/Payload/XHSDownloader.app/Assets.car build/BoundlessAssets.car
+
 echo "== 3. package IPA =="
 cd build
 zip -r -y XHS-Downloader-1.0.0-unsigned.ipa Payload
