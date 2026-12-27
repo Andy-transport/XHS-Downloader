@@ -142,6 +142,7 @@ let xhsDesktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/
 let xhsReferer = "https://www.xiaohongshu.com/"
 let douyinReferer = "https://www.douyin.com/"
 let kuaishouReferer = "https://v.m.chenzhongtech.com/"
+let wechatReferer = "https://channels.weixin.qq.com/"
 // Kuaishou mobile pages (and DKTool) use an iPhone Safari UA; the
 // desktop UA gets a different, emptier page from chenzhongtech.
 let kuaishouMobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -218,8 +219,8 @@ func syncWebViewCookies(from webView: WKWebView) {
 func mediaRequest(urlString: String, platform: String = "xhs", timeout: TimeInterval = 60) -> URLRequest? {
     guard let url = URL(string: urlString) else { return nil }
     var request = URLRequest(url: url)
-    request.setValue(platform == "douyin" ? kuaishouMobileUA : xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-    request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
+    request.setValue((platform == "douyin" || platform == "wechat") ? kuaishouMobileUA : xhsDesktopUA, forHTTPHeaderField: "User-Agent")
+    request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : (platform == "wechat" ? wechatReferer : xhsReferer)), forHTTPHeaderField: "Referer")
     request.timeoutInterval = timeout
     return request
 }
@@ -284,12 +285,14 @@ enum SharePlatform: String {
     case xiaohongshu = "xhs"
     case douyin = "douyin"
     case kuaishou = "kuaishou"
+    case wechat = "wechat"
 }
 
 // Platform detection from the pasted URL: douyin.com / iesdouyin.com /
 // v.douyin.com -> Douyin; xiaohongshu.com / xhslink.com / xhslink.cn -> Xiaohongshu.
 func detectPlatform(from urlString: String) -> SharePlatform? {
     let lower = urlString.lowercased()
+    if lower.contains("weixin.qq.com/sph/") || lower.contains("channels.weixin.qq.com") { return .wechat }
     if lower.contains("douyin.com") || lower.contains("iesdouyin.com") { return .douyin }
     if lower.contains("kuaishou.com") || lower.contains("chenzhongtech.com") || lower.contains("gifshow.com") { return .kuaishou }
     if lower.contains("xiaohongshu.com") || lower.contains("xhslink.com") || lower.contains("xhslink.cn") { return .xiaohongshu }
@@ -894,7 +897,7 @@ final class WebViewVideoDownloader: NSObject, WKNavigationDelegate {
         self.webView = wv
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : (platform == "wechat" ? wechatReferer : xhsReferer)), forHTTPHeaderField: "Referer")
         request.timeoutInterval = 60
         wv.load(request)
         let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器内下载也失败：超时）。") }
@@ -1086,7 +1089,7 @@ final class WebViewVideoWKDownloader: NSObject, WKNavigationDelegate, WKDownload
         self.webView = wv
         var request = URLRequest(url: url)
         request.setValue(xhsDesktopUA, forHTTPHeaderField: "User-Agent")
-        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : xhsReferer), forHTTPHeaderField: "Referer")
+        request.setValue(platform == "douyin" ? douyinReferer : (platform == "kuaishou" ? kuaishouReferer : (platform == "wechat" ? wechatReferer : xhsReferer)), forHTTPHeaderField: "Referer")
         request.timeoutInterval = 60
         wv.load(request)
         let item = DispatchWorkItem { [weak self] in self?.fail("视频下载失败（浏览器下载失败：超时）。") }
@@ -1389,7 +1392,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         cardView.addSubview(linkTextView)
 
         placeholderLabel = UILabel()
-        placeholderLabel.text = "在这里粘贴小红书、抖音或快手的分享链接"
+        placeholderLabel.text = "在这里粘贴小红书、抖音、快手或视频号的分享链接"
         placeholderLabel.font = .systemFont(ofSize: 19)
         placeholderLabel.textColor = .placeholderText
         placeholderLabel.isUserInteractionEnabled = false
@@ -1437,7 +1440,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         platformLabel.text = "平台"
         platformLabel.font = .systemFont(ofSize: 17)
         platformLabel.textColor = .label
-        platformControl = UISegmentedControl(items: ["自动", "小红书", "抖音", "快手"])
+        platformControl = UISegmentedControl(items: ["自动", "小红书", "抖音", "快手", "视频号"])
         platformControl.selectedSegmentIndex = 0
         platformControl.translatesAutoresizingMaskIntoConstraints = false
         let platformRow = UIStackView(arrangedSubviews: [platformLabel, platformControl])
@@ -1457,7 +1460,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
 
         // 5. Status line.
         statusLabel = UILabel()
-        statusLabel.text = "在小红书、抖音或快手点分享 → 复制链接，粘贴到上面，再点解析下载。"
+        statusLabel.text = "在小红书、抖音、快手或视频号点分享 → 复制链接，粘贴到上面，再点解析下载。"
         statusLabel.font = .systemFont(ofSize: 16)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 0
@@ -1753,6 +1756,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         case 1: return .xiaohongshu
         case 2: return .douyin
         case 3: return .kuaishou
+        case 4: return .wechat
         default: return nil
         }
     }
@@ -1801,17 +1805,22 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         guard !isParsing else { return }
         let text = linkTextView.text ?? ""
         guard let firstURL = extractFirstURL(from: text) else {
-            fail("链接里没有找到小红书、抖音或快手的地址，请检查复制的链接。")
+            fail("链接里没有找到小红书、抖音、快手或视频号的地址，请检查复制的链接。")
             return
         }
         guard let platform = selectedPlatformOverride ?? detectPlatform(from: firstURL) else {
-            fail("只支持小红书、抖音和快手的分享链接，请检查复制的链接。")
+            fail("只支持小红书、抖音、快手和视频号的分享链接，请检查复制的链接。")
             return
         }
         isParsing = true
         currentPlatform = platform
-        currentPlatformLabel = platform == .douyin ? "抖音" : (platform == .kuaishou ? "快手" : "小红书")
+        currentPlatformLabel = platform == .douyin ? "抖音" : (platform == .kuaishou ? "快手" : (platform == .wechat ? "视频号" : "小红书"))
         setStatus("正在解析链接…")
+        if platform == .wechat {
+            self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: firstURL)
+            self.parseWechatChannels(link: firstURL)
+            return
+        }
         if platform == .douyin {
             resolveDouyinLink(firstURL) { [weak self] finalURL in
                 guard let self = self else { return }
@@ -1849,6 +1858,80 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             self.currentNote = NoteInfo(title: "", author: "", kind: "", pageURL: pageURL)
             self.parseWithWebView(pageURL: pageURL)
         }
+    }
+
+
+    // WeChat Channels （视频号， build 23): share links
+    // (weixin.qq.com/sph/...) go through the third-party parse API
+    // verified 2026-12-27 (code 200, data.url primary direct link,
+    // data.video_backup[] backups, data.cover). Downloads carry the
+    // channels Referer via mediaRequest(platform: "wechat"); the
+    // candidate loop tries primary then backups.
+    func parseWechatChannels(link: String) {
+        var comps = URLComponents(string: "https://api.aiys.net/api/wxsph")
+        comps?.queryItems = [URLQueryItem(name: "url", value: link)]
+        guard let apiURL = comps?.url else {
+            fail("视频号链接不对，请重新复制。")
+            return
+        }
+        var request = URLRequest(url: apiURL)
+        request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 30
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard error == nil, status == 200, let data = data,
+                      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let d = root["data"] as? [String: Any] else {
+                    self.fail("视频号解析失败，接口没返回结果，请稍后再试或换条新链接。")
+                    return
+                }
+                let title = (d["title"] as? String) ?? (d["desc"] as? String) ?? ""
+                var author = ""
+                if let a = d["author"] as? [String: Any] {
+                    author = (a["name"] as? String) ?? (a["nickname"] as? String) ?? (a["nick_name"] as? String) ?? ""
+                } else if let a = d["author"] as? String { author = a }
+                let cover = (d["cover"] as? String) ?? ""
+                func urlOf(_ v: Any?) -> String {
+                    if let str = v as? String { return str }
+                    if let dict = v as? [String: Any] {
+                        return (dict["url"] as? String) ?? (dict["video_url"] as? String) ?? (dict["download_url"] as? String) ?? ""
+                    }
+                    return ""
+                }
+                var items: [MediaItem] = []
+                let primary = urlOf(d["url"])
+                if !primary.isEmpty {
+                    var candidates = [primary]
+                    if let backups = d["video_backup"] as? [Any] {
+                        for b in backups {
+                            let u = urlOf(b)
+                            if !u.isEmpty && !candidates.contains(u) { candidates.append(u) }
+                        }
+                    }
+                    items.append(MediaItem(id: "wx-video-0", kind: "video", primaryURL: primary,
+                                           fallbackURL: candidates.count > 1 ? candidates[1] : nil,
+                                           thumbURL: cover, duration: 0, platform: "wechat",
+                                           videoURLs: candidates))
+                }
+                if let images = d["images"] as? [Any] {
+                    for (i, img) in images.enumerated() {
+                        let u = urlOf(img)
+                        if !u.isEmpty {
+                            items.append(MediaItem(id: "wx-img-\(i)", kind: "image", primaryURL: u,
+                                                   fallbackURL: nil, thumbURL: u, duration: 0, platform: "wechat"))
+                        }
+                    }
+                }
+                guard !items.isEmpty else {
+                    self.fail("视频号解析没拿到视频地址，可能是链接过期，请重新复制。")
+                    return
+                }
+                self.finishParse(items: items, title: title, author: author,
+                                 isVideo: items.contains { $0.kind == "video" })
+            }
+        }.resume()
     }
 
     // v.douyin.com short links (and iesdouyin.com share links) redirect
