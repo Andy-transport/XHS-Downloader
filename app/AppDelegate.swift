@@ -1868,70 +1868,105 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
     // channels Referer via mediaRequest(platform: "wechat"); the
     // candidate loop tries primary then backups.
     func parseWechatChannels(link: String) {
-        var comps = URLComponents(string: "https://api.aiys.net/api/wxsph")
+        // build 24: multi-endpoint polling. aiys was the only free
+        // no-key endpoint verified working (2026-12-27 morning) but
+        // returned 502 that evening; the other known endpoints need
+        // a key today and fail fast, but stay in the list so a
+        // future free tier works without an update. aiys retries
+        // 3x with backoff; per-request timeout raised 30s -> 45s.
+        let endpoints: [(base: String, attempts: Int)] = [
+            ("https://api.aiys.net/api/wxsph", 3),
+            ("https://api.xiaotuo.net/wxsph", 1),
+            ("https://taotoken.net/api/wxsph", 1),
+            ("https://api-new.ifphp.com/api/wxsph", 1),
+            ("https://xiaoapis.com/api/video/weixin", 1),
+        ]
+        tryWechatEndpoint(link: link, endpoints: endpoints, index: 0, attempt: 1)
+    }
+
+    func tryWechatEndpoint(link: String, endpoints: [(base: String, attempts: Int)], index: Int, attempt: Int) {
+        guard index < endpoints.count else {
+            fail("视频号解析失败，几个接口都没返回结果（主接口可能暂时挂了），请稍后再试或换条新链接。")
+            return
+        }
+        let ep = endpoints[index]
+        var comps = URLComponents(string: ep.base)
         comps?.queryItems = [URLQueryItem(name: "url", value: link)]
         guard let apiURL = comps?.url else {
-            fail("视频号链接不对，请重新复制。")
+            tryWechatEndpoint(link: link, endpoints: endpoints, index: index + 1, attempt: 1)
             return
         }
         var request = URLRequest(url: apiURL)
         request.setValue(kuaishouMobileUA, forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 30
+        request.timeoutInterval = 45
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
             DispatchQueue.main.async {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard error == nil, status == 200, let data = data,
-                      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let d = root["data"] as? [String: Any] else {
-                    self.fail("视频号解析失败，接口没返回结果，请稍后再试或换条新链接。")
+                if error == nil, status == 200, let data = data,
+                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   self.handleWechatResult(root: root) {
                     return
                 }
-                let title = (d["title"] as? String) ?? (d["desc"] as? String) ?? ""
-                var author = ""
-                if let a = d["author"] as? [String: Any] {
-                    author = (a["name"] as? String) ?? (a["nickname"] as? String) ?? (a["nick_name"] as? String) ?? ""
-                } else if let a = d["author"] as? String { author = a }
-                let cover = (d["cover"] as? String) ?? ""
-                func urlOf(_ v: Any?) -> String {
-                    if let str = v as? String { return str }
-                    if let dict = v as? [String: Any] {
-                        return (dict["url"] as? String) ?? (dict["video_url"] as? String) ?? (dict["download_url"] as? String) ?? ""
+                if attempt < ep.attempts {
+                    let delay = Double(attempt * 2)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.tryWechatEndpoint(link: link, endpoints: endpoints, index: index, attempt: attempt + 1)
                     }
-                    return ""
+                } else {
+                    self.tryWechatEndpoint(link: link, endpoints: endpoints, index: index + 1, attempt: 1)
                 }
-                var items: [MediaItem] = []
-                let primary = urlOf(d["url"])
-                if !primary.isEmpty {
-                    var candidates = [primary]
-                    if let backups = d["video_backup"] as? [Any] {
-                        for b in backups {
-                            let u = urlOf(b)
-                            if !u.isEmpty && !candidates.contains(u) { candidates.append(u) }
-                        }
-                    }
-                    items.append(MediaItem(id: "wx-video-0", kind: "video", primaryURL: primary,
-                                           fallbackURL: candidates.count > 1 ? candidates[1] : nil,
-                                           thumbURL: cover, duration: 0, platform: "wechat",
-                                           videoURLs: candidates))
-                }
-                if let images = d["images"] as? [Any] {
-                    for (i, img) in images.enumerated() {
-                        let u = urlOf(img)
-                        if !u.isEmpty {
-                            items.append(MediaItem(id: "wx-img-\(i)", kind: "image", primaryURL: u,
-                                                   fallbackURL: nil, thumbURL: u, duration: 0, platform: "wechat"))
-                        }
-                    }
-                }
-                guard !items.isEmpty else {
-                    self.fail("视频号解析没拿到视频地址，可能是链接过期，请重新复制。")
-                    return
-                }
-                self.finishParse(items: items, title: title, author: author,
-                                 isVideo: items.contains { $0.kind == "video" })
             }
         }.resume()
+    }
+
+    // Returns true when the payload carried usable media.
+    func handleWechatResult(root: [String: Any]) -> Bool {
+        let d = (root["data"] as? [String: Any]) ?? root
+        let title = (d["title"] as? String) ?? (d["desc"] as? String) ?? ""
+        var author = ""
+        if let a = d["author"] as? [String: Any] {
+            author = (a["name"] as? String) ?? (a["nickname"] as? String) ?? (a["nick_name"] as? String) ?? ""
+        } else if let a = d["author"] as? String { author = a }
+        let cover = (d["cover"] as? String) ?? (d["cover_url"] as? String) ?? ""
+        func urlOf(_ v: Any?) -> String {
+            if let str = v as? String { return str }
+            if let dict = v as? [String: Any] {
+                return (dict["url"] as? String) ?? (dict["video_url"] as? String) ?? (dict["download_url"] as? String) ?? ""
+            }
+            return ""
+        }
+        var items: [MediaItem] = []
+        var candidates: [String] = []
+        for key in ["url", "video_url", "download_url", "play_url"] {
+            let u = urlOf(d[key])
+            if !u.isEmpty && !candidates.contains(u) { candidates.append(u) }
+        }
+        if let backups = d["video_backup"] as? [Any] {
+            for b in backups {
+                let u = urlOf(b)
+                if !u.isEmpty && !candidates.contains(u) { candidates.append(u) }
+            }
+        }
+        if let primary = candidates.first {
+            items.append(MediaItem(id: "wx-video-0", kind: "video", primaryURL: primary,
+                                   fallbackURL: candidates.count > 1 ? candidates[1] : nil,
+                                   thumbURL: cover, duration: 0, platform: "wechat",
+                                   videoURLs: candidates))
+        }
+        if let images = d["images"] as? [Any] {
+            for (i, img) in images.enumerated() {
+                let u = urlOf(img)
+                if !u.isEmpty {
+                    items.append(MediaItem(id: "wx-img-\(i)", kind: "image", primaryURL: u,
+                                           fallbackURL: nil, thumbURL: u, duration: 0, platform: "wechat"))
+                }
+            }
+        }
+        guard !items.isEmpty else { return false }
+        finishParse(items: items, title: title, author: author,
+                    isVideo: items.contains { $0.kind == "video" })
+        return true
     }
 
     // v.douyin.com short links (and iesdouyin.com share links) redirect
