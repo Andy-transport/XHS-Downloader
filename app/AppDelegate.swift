@@ -2076,6 +2076,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
             case .douyin: js = Self.douyinJsExtractor
             case .kuaishou: js = Self.kuaishouJsExtractor
             case .xiaohongshu: js = Self.jsExtractor
+            case .wechat: js = Self.jsExtractor // 视频号走接口解析，不走 WebView；此处仅补齐 switch
             }
             self.webView.evaluateJavaScript(js) { [weak self] result, _ in
                 guard let self = self, !self.webDone else { return }
@@ -2100,6 +2101,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
                 case .douyin: self.handleParsedDouyinNote(dict)
                 case .kuaishou: self.handleParsedKuaishouNote(dict)
                 case .xiaohongshu: self.handleParsedNote(dict)
+                case .wechat: self.parseWechatChannels(link: self.currentNote?.pageURL ?? "")
                 }
             }
         }
@@ -2111,6 +2113,7 @@ class DownloaderViewController: UIViewController, WKNavigationDelegate, UICollec
         case .douyin: fallbackDouyinParse(pageURL: pageURL)
         case .kuaishou: fallbackKuaishouParse(pageURL: pageURL)
         case .xiaohongshu: fallbackParse(pageURL: pageURL)
+        case .wechat: parseWechatChannels(link: pageURL)
         }
     }
 
